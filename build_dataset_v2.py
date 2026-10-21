@@ -617,8 +617,8 @@ def save_topics(new):
             f.write(json.dumps({"idx": idx, "topic": topic}) + "\n")
 
 
-def label_items(items, client, topics, stop=None):
-    """Label the unlabelled items in batches. `stop()` is checked after every batch."""
+def label_items(items, client, topics, stop=None, report=None):
+    """Label the unlabelled items in batches. `stop()` is checked after every batch; `report()` prints progress."""
     todo = [it for it in items if int(it["idx"]) not in topics]
     calls = 0
     for start in range(0, len(todo), TOPIC_BATCH):
@@ -633,6 +633,8 @@ def label_items(items, client, topics, stop=None):
         save_topics(new)
         if calls % 25 == 0:
             print(f"  topic labelling: {calls} requests, {len(topics):,} articles labelled", flush=True)
+            if report:
+                report()
     return calls
 
 
@@ -804,6 +806,7 @@ def import_v2(path, client, quotas, topics):
     for r in read_jsonl(path):
         v2[r["pair_id"]] = r                                        # latest record per pair (v2 appends repairs)
     progress = load_progress()
+    already = sum(1 for pid in v2 if pid in progress)
     cands = []
     for r in v2.values():
         if r.get("status") != "ok" or r["pair_id"] in progress or r["qa"].get("needs_review"):
@@ -814,7 +817,8 @@ def import_v2(path, client, quotas, topics):
         if len({ws(c["altered_text"]) for c in r["changes"]}) > MAX_FACTS or not is_sinhala_article(r["original"]["content"]):
             continue
         cands.append(r)
-    print(f"v2 file: {len(v2):,} pairs, {len(cands):,} are clean, single-type and single-fact.")
+    print(f"v2 file: {len(v2):,} pairs. {already:,} are already imported from an earlier run; "
+          f"{len(cands):,} new pairs are clean, single-type and single-fact.")
     items = [{"idx": int(r["pair_id"][2:]), "raw_category": r["category"], "headline": r["original"]["headline"],
               "lead": r["original"]["content"][:300]} for r in cands]
     label_items(items, client, topics)
@@ -909,7 +913,8 @@ def generate(plan, texts, client, quotas, limit=None):
         short = {c: need[c] for c in exhausted if need[c] > 0}
         if short:
             print(f"\nRan out of candidates for {len(short)} cell(s): {short}\n"
-                  f"Raise POOL_SIZE or RESERVE_FACTOR, delete plan.json and run again (finished work is kept).")
+                  f"Label more articles (run WITHOUT --skip-labelling, or raise POOL_SIZE), delete plan.json and run again "
+                  f"(finished work is kept).")
 
 
 # =============================================================================
@@ -942,6 +947,7 @@ def export_all():
             flat.append({"row_id": f"{r['pair_id']}_{label[0]}", "pair_id": r["pair_id"], "label": label,
                          "label_id": 0 if label == "CREDIBLE" else 1, "split": split[r["pair_id"]],
                          "topic": r["topic"], "change_type": r["change_type"] if label == "FALSE" else "",
+                         "origin": "v2 (reused)" if r["generation"].get("reused_from") else "v3 (new)",
                          "raw_category": r["raw_category"], "source": r["source"], "timestamp": r["timestamp"],
                          "url": r["url"], "headline": d["headline"], "content": d["content"]})
     flat_df = pd.DataFrame(flat)
@@ -1041,7 +1047,7 @@ def _style_workbook(book):
 
 
 # =============================================================================
-def main(plan_only=False, limit=None, export_only=False, import_path=None):
+def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_labelling=False):
     if export_only:
         export_all()
         return
@@ -1066,9 +1072,17 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None):
                 have = Counter(topics[int(it["idx"])] for it in pool if int(it["idx"]) in topics)
                 return all(have[t] >= want[t] for t in TOPICS)
 
-            if not enough():
+            def report():
+                have_now = Counter(topics[int(it["idx"])] for it in pool if int(it["idx"]) in topics)
+                print("    per topic (labelled / wanted): " + ", ".join(
+                    f"{t[:7]} {have_now[t]:,}/{want[t]:,}" for t in TOPICS), flush=True)
+
+            if skip_labelling and not enough():
+                print("Skipping more topic labelling (--skip-labelling): planning with the labels collected so far.")
+            elif not enough():
                 print("Labelling topics (cheap requests, 40 articles each) ...")
-                label_items(pool, client, topics, stop=enough)
+                report()
+                label_items(pool, client, topics, stop=enough, report=report)
             have = Counter(topics[int(it["idx"])] for it in pool if int(it["idx"]) in topics)
             print("\nCandidates per topic (labelled / wanted incl. reserve):")
             for t in TOPICS:
@@ -1080,7 +1094,8 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None):
             print_grid("Already done (clean pairs):", clean_counts(load_progress()))
             if shortfall:
                 print(f"\nNot enough suitable candidates for {len(shortfall)} cell(s): {shortfall}\n"
-                      f"Raise POOL_SIZE (more articles read) and run --plan again.")
+                      f"Run again WITHOUT --skip-labelling to label more articles (or raise POOL_SIZE), "
+                      f"delete plan.json, and continue. Finished work is kept.")
             else:
                 print("\nEvery cell has enough planned candidates.")
             if plan_only:
@@ -1103,5 +1118,8 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=None, help="process only N articles (use 20 to test)")
     ap.add_argument("--export-only", action="store_true", help="rebuild the output files from saved progress")
     ap.add_argument("--import-v2", default=None, help="path to the v2 progress.jsonl, to reuse suitable pairs")
+    ap.add_argument("--skip-labelling", action="store_true",
+                    help="do not label more topics; plan and generate with the labels collected so far")
     args, _ = ap.parse_known_args()
-    main(plan_only=args.plan, limit=args.limit, export_only=args.export_only, import_path=args.import_v2)
+    main(plan_only=args.plan, limit=args.limit, export_only=args.export_only, import_path=args.import_v2,
+         skip_labelling=args.skip_labelling)
