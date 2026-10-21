@@ -429,10 +429,18 @@ def out_path(name):
 
 
 def read_jsonl(path):
+    """Read a .jsonl file. A damaged line (for example after the window was closed mid-write) is skipped, not fatal."""
     if not os.path.exists(path):
         return []
+    rows = []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+        for n, line in enumerate(f, 1):
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    print(f"WARNING: skipped a damaged line {n} in {path}")
+    return rows
 
 
 def get_index(path):
@@ -581,7 +589,7 @@ class GeminiClient:
         """items: list of dicts with idx, raw_category, headline, lead. Returns {idx: topic} for valid answers."""
         topics_block = "\n".join(f"- {k}: {v}" for k, v in TOPICS.items())
         lines = [json.dumps({"id": n, "section": it["raw_category"], "headline": it["headline"],
-                             "first_lines": (it.get("lead") or "")[:200]}, ensure_ascii=False)
+                             "first_lines": (it.get("lead") or "")[:120]}, ensure_ascii=False)
                  for n, it in enumerate(items)]
         res = self.call_json(TOPIC_PROMPT.format(topics_block=topics_block, items="\n".join(lines)),
                              TOPIC_SCHEMA, temperature=0.0, model=TOPIC_MODEL_NAME)
