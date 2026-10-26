@@ -102,12 +102,12 @@ TOPICS = {
 
 # Change types. Every type gets the same number of pairs. The definitions are written so that they do not overlap.
 CHANGE_TYPES = {
-    "PERSON": "the name or identity of a person who did something or is described (not who made a statement)",
+    "PERSON": "the name or identity of a specific person who did something or is described (not who made a statement; not a nationality or a group)",
     "QUOTE_ATTRIBUTION": "who made a statement or quote (change the speaker; keep the statement itself)",
     "ORGANISATION": "the name of an organisation, party, company, ministry or institution",
-    "LOCATION": "a place, village, city, district, country or venue",
-    "DATE_TIME": "a date, day, month, year, time or duration",
-    "NUMBER_STATISTIC": "a count, amount, price, percentage or other statistic (in digits or in words)",
+    "LOCATION": "a place, village, city, district, country or venue, or a nationality that stands for a country (for example Chinese -> Russian)",
+    "DATE_TIME": "the date, day, month, year or time when the MAIN event happened or will happen, or how long it lasted (not a relative word such as yesterday/tomorrow on its own; not a count or an ordinal such as '30th death')",
+    "NUMBER_STATISTIC": "a count, amount, price, rate, percentage, ordinal or other statistic, in digits or in words (for example number of victims, exchange rate, '30th death')",
     "EVENT_OUTCOME": "the result of an event (won/lost, approved/rejected, arrested/released, passed/failed)",
     "CLAIM_REVERSAL": "the direction or truth of the main claim (increase/decrease, will/will not, true/false)",
 }
@@ -126,7 +126,9 @@ REQUESTS_PER_MINUTE = 12          # raise this if your Vertex AI quota allows (f
 MAX_RETRIES = 4
 MIN_SIMILARITY = 0.85
 EXCEL_CELL_LIMIT = 32000
-PROMPT_VERSION = "v3.1"            # v3.1: the changed fact must be central to the story
+PROMPT_VERSION = "v3.2"            # v3.1: central fact; v3.2: sharper type definitions + independent type check
+VERIFY_CHANGES = True             # second Gemini call that checks the change type and whether the fact is central
+REQUIRE_CENTRAL = True            # a pair whose changed fact the checker calls minor goes to the Review sheet
 
 COL = dict(source="Source", timestamp="Timestamp", headline="Headline", content="News Content",
            url="URL", category="Category")
@@ -178,6 +180,31 @@ ALTER_SCHEMA = {
         },
     },
     "required": ["possible", "altered_headline", "altered_content", "changes"],
+}
+
+VERIFY_PROMPT = """You are checking one item of a Sinhala misinformation dataset. A real news article was altered to make it false.
+Judge the alteration INDEPENDENTLY; do not assume the label you might expect.
+
+Change types (choose exactly one, or OTHER if none fits):
+{types_block}
+- OTHER: none of the above
+
+Original headline:
+{headline}
+
+The changes (original -> altered), each with the surrounding original text:
+{changes_block}
+
+Answer:
+- change_type: the ONE type that best describes what was changed (all listed changes belong to the same fact).
+- central: true if the changed fact is part of the main point of the story (what a reader would remember), false if it is a minor detail.
+- reason: maximum 15 words in English.
+"""
+
+VERIFY_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {"change_type": {"type": "STRING"}, "central": {"type": "BOOLEAN"}, "reason": {"type": "STRING"}},
+    "required": ["change_type", "central", "reason"],
 }
 
 TOPIC_PROMPT = """Classify each Sinhala news item into exactly ONE topic.
@@ -595,6 +622,18 @@ class GeminiClient:
         prompt = ALTER_PROMPT.format(ctype=ctype, definition=CHANGE_TYPES[ctype], headline=headline, content=content)
         return self.call_json(prompt, ALTER_SCHEMA, temperature=0.8)
 
+    def verify(self, record):
+        """Independent check of one clean pair: which change type is it really, and is the changed fact central?"""
+        types_block = "\n".join(f"- {k}: {v}" for k, v in CHANGE_TYPES.items())
+        lines = []
+        for c in record["changes"][:6]:
+            src = record["original"]["headline" if c["field"] == "headline" else "content"]
+            lines.append(f'- [{c["field"]}] "{c["original_text"]}" -> "{c["altered_text"]}"\n'
+                         f'  context: ...{_context(src, c["original_text"])}...')
+        prompt = VERIFY_PROMPT.format(types_block=types_block, headline=record["original"]["headline"],
+                                      changes_block="\n".join(lines))
+        return self.call_json(prompt, VERIFY_SCHEMA, temperature=0.0)
+
     def classify(self, items):
         """items: list of dicts with idx, raw_category, headline, lead. Returns {idx: topic} for valid answers."""
         topics_block = "\n".join(f"- {k}: {v}" for k, v in TOPICS.items())
@@ -683,9 +722,12 @@ def remaining_need(quotas, progress):
     return {cell: max(0, q - done[cell]) for cell, q in quotas.items()}
 
 
-def make_plan(pool, topics, quotas, progress):
-    """Assign articles to grid cells. Within each topic the sources take turns, so no single site dominates."""
+def make_plan(pool, topics, quotas, progress, cap=None):
+    """Assign articles to grid cells. Within each topic the sources take turns, so no single site dominates.
+    cap (test runs only): at most this many articles per cell, so every change type gets some candidates."""
     need = remaining_need(quotas, progress)
+    if cap:
+        need = {cell: min(n, cap) for cell, n in need.items()}
     used = {int(pid[2:]) for pid in progress}                       # pair_id = "NS" + NSINA position
     by_topic = defaultdict(list)
     for it in pool:
@@ -777,6 +819,39 @@ def build_record(row, result, assigned, model_name):
                          {"model": model_name, "prompt_version": PROMPT_VERSION,
                           "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")},
                          {"headline": raw_h, "content": raw_c} if format_drift else None)
+
+
+def _context(text, span, width=150):
+    """About `width` characters of original text on each side of the changed span."""
+    t, sp = ws(text), ws(span)
+    i = t.find(sp)
+    if i < 0:
+        return t[:2 * width]
+    return t[max(0, i - width): i + len(sp) + width]
+
+
+def apply_verification(record, result):
+    """Store the checker's answer. The pair stays clean only if the checker agrees on the type (and, if
+    REQUIRE_CENTRAL, calls the fact central). Disagreements go to the Review sheet with the reason."""
+    qa = record["qa"]
+    if "_error" in result:
+        qa.update(verify_type=None, verify_central=None, verify_reason=result["_error"][:200], type_agreed=False)
+        reason = "type check could not run"
+    else:
+        vtype = str(result.get("change_type", "")).strip().upper()
+        central = bool(result.get("central"))
+        qa.update(verify_type=vtype, verify_central=central, verify_reason=str(result.get("reason", ""))[:200],
+                  type_agreed=vtype == record["change_type"])
+        reason = None
+        if vtype != record["change_type"]:
+            reason = f"type check: checker says {vtype}, generator says {record['change_type']}"
+        elif REQUIRE_CENTRAL and not central:
+            reason = "type check: changed fact is a minor detail"
+    if reason:
+        record["clean"] = False
+        qa["needs_review"] = True
+        qa["review_reason"] = "; ".join(x for x in (qa.get("review_reason"), reason) if x)
+    return record
 
 
 def _fact_norm(text):
@@ -964,6 +1039,8 @@ def generate(plan, texts, client, quotas, limit=None):
             row = dict(texts[idx], article_id="NS%07d" % idx, topic=topic)
             record = build_record(row, client.alter(row[COL["headline"]], row[COL["content"]], ctype), ctype, client.model)
             calls += 1
+            if VERIFY_CHANGES and record["status"] == "ok" and record["clean"]:
+                record = apply_verification(record, client.verify(record))
             append_progress(record)
             if record["status"] == "ok" and record["clean"]:
                 got = (topic, record["change_type"])               # a different type still counts if that cell needs it
@@ -1034,10 +1111,14 @@ def export_all():
     assigned_ok = sum(r["change_type"] == r["assigned_type"] for r in core)
     totals = pd.DataFrame({"measure": ["pairs in the balanced dataset", "target pairs", "CREDIBLE rows", "FALSE rows",
                                        "pairs where Gemini used the assigned type",
-                                       "pairs where the headline was also changed", "pairs reused from v2",
+                                       "pairs where the headline was also changed",
+                                       "pairs whose type the checker confirmed",
+                                       "attempts rejected by the type/central check", "pairs reused from v2",
                                        "extra or flagged pairs (Review sheet)", "failed attempts"],
                            "value": [len(core), sum(quotas.values()), len(core), len(core), assigned_ok,
                                      sum(r["original"]["headline"] != r["altered"]["headline"] for r in core),
+                                     sum(bool(r["qa"].get("type_agreed")) for r in core),
+                                     sum("type check" in (r["qa"].get("review_reason") or "") for r in ok),
                                      sum(bool(r["generation"].get("reused_from")) for r in core),
                                      len(extra), len(failed)]})
     fail_df = pd.DataFrame([{"pair_id": r["pair_id"], "topic": r.get("topic"), "assigned_type": r.get("assigned_type"),
@@ -1173,7 +1254,7 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
             print("\nCandidates per topic (labelled / wanted incl. reserve):")
             for t in TOPICS:
                 print(f"  {t:18s} {have[t]:7,d} / {want[t]:,}" + ("" if have[t] >= want[t] else "   <-- SHORT"))
-            plan, shortfall = make_plan(pool, topics, quotas, load_progress())
+            plan, shortfall = make_plan(pool, topics, quotas, load_progress(), cap=3 if limit else None)
             if limit:
                 print("Test run (--limit): only a few articles per topic were labelled, so the shortfall check is skipped.\n"
                       "plan.json is NOT saved; the full run will label enough topics and plan properly.")
