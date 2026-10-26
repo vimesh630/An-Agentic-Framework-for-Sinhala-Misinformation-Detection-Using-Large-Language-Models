@@ -36,12 +36,19 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import time
+import traceback
 import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Use one thread for the maths libraries. On Windows, OpenBLAS otherwise reserves memory for every CPU thread
+# when pandas/numpy load, and can crash with "OpenBLAS error: Memory allocation still failed".
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
 
 import pandas as pd
 
@@ -593,6 +600,8 @@ class GeminiClient:
                  for n, it in enumerate(items)]
         res = self.call_json(TOPIC_PROMPT.format(topics_block=topics_block, items="\n".join(lines)),
                              TOPIC_SCHEMA, temperature=0.0, model=TOPIC_MODEL_NAME)
+        if isinstance(res, dict) and res.get("_error"):
+            print(f"    topic labelling request failed: {res['_error']}", flush=True)
         out = {}
         for lab in (res.get("labels") or []) if isinstance(res, dict) else []:
             try:
@@ -620,7 +629,7 @@ def save_topics(new):
 def label_items(items, client, topics, stop=None, report=None):
     """Label the unlabelled items in batches. `stop()` is checked after every batch; `report()` prints progress."""
     todo = [it for it in items if int(it["idx"]) not in topics]
-    calls = 0
+    calls, empty_in_row = 0, 0
     for start in range(0, len(todo), TOPIC_BATCH):
         if stop and stop():
             break
@@ -629,6 +638,13 @@ def label_items(items, client, topics, stop=None, report=None):
             break
         new = client.classify(todo[start:start + TOPIC_BATCH])
         calls += 1
+        if not new:
+            empty_in_row += 1
+            if empty_in_row >= 5:
+                raise RuntimeError("5 topic-labelling requests in a row gave no labels (see the messages above). "
+                                   "Check the model name, your Vertex AI quota and 'gcloud auth application-default login'.")
+            continue
+        empty_in_row = 0
         topics.update(new)
         save_topics(new)
         if calls % 25 == 0:
@@ -1047,10 +1063,29 @@ def _style_workbook(book):
 
 
 # =============================================================================
-def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_labelling=False):
+def start_fresh():
+    """Move the old output folder to a backup folder, so the run starts from zero.
+    index.csv.gz and pool.jsonl are copied back: they are plain NSINA reads with a fixed seed (no Gemini output),
+    so a new run would rebuild exactly the same files, only slower."""
+    if not os.path.isdir(OUTPUT_DIR) or not os.listdir(OUTPUT_DIR):
+        print("Fresh start: no old output found.")
+        return
+    backup = f"{OUTPUT_DIR}_backup_{datetime.now():%Y%m%d_%H%M%S}"
+    os.rename(OUTPUT_DIR, backup)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    for name in ("index.csv.gz", "pool.jsonl"):
+        if os.path.exists(os.path.join(backup, name)):
+            shutil.copy2(os.path.join(backup, name), out_path(name))
+    print(f"Fresh start: old output moved to {backup}\n"
+          f"Starting from zero (no topic labels, no pairs, no plan).")
+
+
+def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_labelling=False, fresh=False):
     if export_only:
         export_all()
         return
+    if fresh:
+        start_fresh()
     ensure_env_template()
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     client = GeminiClient(MODEL_NAME)
@@ -1060,13 +1095,16 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
         if import_path:
             import_v2(import_path, client, quotas, topics)
         plan_file = out_path("plan.json")
-        if plan_only or not os.path.exists(plan_file):
+        plan = None
+        if plan_only or limit or not os.path.exists(plan_file):
             path = nsina_file()
             pool = get_pool(path, get_index(path))
             need_topic = Counter()
             for (t, k), n in remaining_need(quotas, load_progress()).items():
                 need_topic[t] += n
             want = {t: math.ceil(n * (1 + RESERVE_FACTOR)) for t, n in need_topic.items()}
+            if limit:                                               # test run: a few labelled articles per topic is enough
+                want = {t: min(want[t], 40) for t in want}
 
             def enough():
                 have = Counter(topics[int(it["idx"])] for it in pool if int(it["idx"]) in topics)
@@ -1088,8 +1126,12 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
             for t in TOPICS:
                 print(f"  {t:18s} {have[t]:7,d} / {want[t]:,}" + ("" if have[t] >= want[t] else "   <-- SHORT"))
             plan, shortfall = make_plan(pool, topics, quotas, load_progress())
-            with open(plan_file, "w", encoding="utf-8") as f:
-                json.dump(plan, f)
+            if limit:
+                print("Test run (--limit): plan.json is NOT saved, so the full run will label enough topics and plan properly.")
+                shortfall = {}
+            else:
+                with open(plan_file, "w", encoding="utf-8") as f:
+                    json.dump(plan, f)
             print_grid("Target pairs per topic x change type:", quotas)
             print_grid("Already done (clean pairs):", clean_counts(load_progress()))
             if shortfall:
@@ -1100,8 +1142,9 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
                 print("\nEvery cell has enough planned candidates.")
             if plan_only:
                 return
-        with open(plan_file, encoding="utf-8") as f:
-            plan = json.load(f)
+        if plan is None:
+            with open(plan_file, encoding="utf-8") as f:
+                plan = json.load(f)
         texts = get_texts(NSINA_JSON_PATH or nsina_file(), plan)
         generate(plan, texts, client, quotas, limit=limit)
     except FatalApiError as e:
@@ -1109,6 +1152,9 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
               f"Everything finished so far is saved; fix it and run again.")
     except KeyboardInterrupt:
         print("\nStopped. Everything finished so far is saved; run again to continue.")
+    except Exception:
+        traceback.print_exc()
+        print("\nSTOPPED because of the error above. Everything finished so far is saved.")
     export_all()
 
 
@@ -1120,6 +1166,8 @@ if __name__ == "__main__":
     ap.add_argument("--import-v2", default=None, help="path to the v2 progress.jsonl, to reuse suitable pairs")
     ap.add_argument("--skip-labelling", action="store_true",
                     help="do not label more topics; plan and generate with the labels collected so far")
+    ap.add_argument("--fresh", action="store_true",
+                    help="move the old output folder to a backup and start the whole dataset from zero")
     args, _ = ap.parse_known_args()
     main(plan_only=args.plan, limit=args.limit, export_only=args.export_only, import_path=args.import_v2,
-         skip_labelling=args.skip_labelling)
+         skip_labelling=args.skip_labelling, fresh=args.fresh)
