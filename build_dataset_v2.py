@@ -102,10 +102,10 @@ TOPICS = {
 
 # Change types. Every type gets the same number of pairs. The definitions are written so that they do not overlap.
 CHANGE_TYPES = {
-    "PERSON": "the name or identity of a specific person who did something or is described (not who made a statement; not a nationality or a group)",
-    "QUOTE_ATTRIBUTION": "who made a statement or quote (change the speaker; keep the statement itself)",
-    "ORGANISATION": "the name of an organisation, party, company, ministry or institution",
-    "LOCATION": "a place, village, city, district, country or venue, or a nationality that stands for a country (for example Chinese -> Russian)",
+    "PERSON": "the name or identity of a specific person who did something or is described (if the person is the SOURCE of a statement, use QUOTE_ATTRIBUTION; not a nationality or a group)",
+    "QUOTE_ATTRIBUTION": "who made a statement, announcement or quote: the speaker or source is changed (a person OR an organisation), the statement itself is kept",
+    "ORGANISATION": "the name of an organisation, party, company, ministry or institution that did something or is described (if it is the SOURCE of a statement, use QUOTE_ATTRIBUTION; a country is LOCATION)",
+    "LOCATION": "a place, village, city, district, country or venue, or a nationality that stands for a country (for example Chinese -> Russian); a country name is always LOCATION",
     "DATE_TIME": "the date, day, month, year or time when the MAIN event happened or will happen, or how long it lasted (not a relative word such as yesterday/tomorrow on its own; not a count or an ordinal such as '30th death')",
     "NUMBER_STATISTIC": "a count, amount, price, rate, percentage, ordinal or other statistic, in digits or in words (for example number of victims, exchange rate, '30th death')",
     "EVENT_OUTCOME": "the result of an event (won/lost, approved/rejected, arrested/released, passed/failed)",
@@ -126,9 +126,12 @@ REQUESTS_PER_MINUTE = 12          # raise this if your Vertex AI quota allows (f
 MAX_RETRIES = 4
 MIN_SIMILARITY = 0.85
 EXCEL_CELL_LIMIT = 32000
-PROMPT_VERSION = "v3.2"            # v3.1: central fact; v3.2: sharper type definitions + independent type check
+PROMPT_VERSION = "v3.3"            # v3.1 central fact; v3.2 sharper types + type check; v3.3 no type overlap, central only recorded
 VERIFY_CHANGES = True             # second Gemini call that checks the change type and whether the fact is central
-REQUIRE_CENTRAL = True            # a pair whose changed fact the checker calls minor goes to the Review sheet
+REQUIRE_CENTRAL = False           # True = pairs the checker calls "minor" go to the Review sheet. False = only recorded
+RELABEL_TO_CHECKER = True         # generator only repeats the assigned type; if the checker names another valid type,
+                                  # the pair takes the checker's type (recorded in qa.relabelled_from). False = reject it
+REWORDED_TYPES = ("EVENT_OUTCOME", "CLAIM_REVERSAL")   # one fact, but each occurrence may need different wording
 
 COL = dict(source="Source", timestamp="Timestamp", headline="Headline", content="News Content",
            url="URL", category="Category")
@@ -198,13 +201,15 @@ The changes (original -> altered), each with the surrounding original text:
 Answer:
 - change_type: the ONE type that best describes what was changed (all listed changes belong to the same fact).
 - central: true if the changed fact is part of the main point of the story (what a reader would remember), false if it is a minor detail.
+- one_fact: true if all listed changes alter the SAME single fact (different wordings of one change count as one fact), false if two or more different facts were changed.
 - reason: maximum 15 words in English.
 """
 
 VERIFY_SCHEMA = {
     "type": "OBJECT",
-    "properties": {"change_type": {"type": "STRING"}, "central": {"type": "BOOLEAN"}, "reason": {"type": "STRING"}},
-    "required": ["change_type", "central", "reason"],
+    "properties": {"change_type": {"type": "STRING"}, "central": {"type": "BOOLEAN"}, "one_fact": {"type": "BOOLEAN"},
+                   "reason": {"type": "STRING"}},
+    "required": ["change_type", "central", "one_fact", "reason"],
 }
 
 TOPIC_PROMPT = """Classify each Sinhala news item into exactly ONE topic.
@@ -831,21 +836,32 @@ def _context(text, span, width=150):
 
 
 def apply_verification(record, result):
-    """Store the checker's answer. The pair stays clean only if the checker agrees on the type (and, if
-    REQUIRE_CENTRAL, calls the fact central). Disagreements go to the Review sheet with the reason."""
+    """Store the checker's answer. If the checker names another valid type, the pair takes that type
+    (RELABEL_TO_CHECKER). More than one fact (or minor, if REQUIRE_CENTRAL) -> Review sheet with the reason."""
     qa = record["qa"]
     if "_error" in result:
-        qa.update(verify_type=None, verify_central=None, verify_reason=result["_error"][:200], type_agreed=False)
+        qa.update(verify_type=None, verify_central=None, verify_one_fact=None, verify_reason=result["_error"][:200],
+                  type_agreed=False)
         reason = "type check could not run"
     else:
         vtype = str(result.get("change_type", "")).strip().upper()
         central = bool(result.get("central"))
-        qa.update(verify_type=vtype, verify_central=central, verify_reason=str(result.get("reason", ""))[:200],
-                  type_agreed=vtype == record["change_type"])
+        one_fact = result.get("one_fact") is not False
+        qa.update(verify_type=vtype, verify_central=central, verify_one_fact=one_fact,
+                  verify_reason=str(result.get("reason", ""))[:200], type_agreed=vtype == record["change_type"])
         reason = None
-        if vtype != record["change_type"]:
-            reason = f"type check: checker says {vtype}, generator says {record['change_type']}"
-        elif REQUIRE_CENTRAL and not central:
+        if not one_fact:
+            reason = "type check: more than one fact changed"
+        elif vtype != record["change_type"]:
+            if RELABEL_TO_CHECKER and vtype in CHANGE_TYPES:
+                qa["relabelled_from"] = record["change_type"]
+                record["change_type"] = vtype
+                qa["type_matches_assignment"] = False
+                for c in record["changes"]:
+                    c["change_type"] = vtype
+            else:
+                reason = f"type check: checker says {vtype}, generator says {record['change_type']}"
+        if not reason and REQUIRE_CENTRAL and not central:
             reason = "type check: changed fact is a minor detail"
     if reason:
         record["clean"] = False
@@ -916,7 +932,7 @@ def finish_record(base, orig_h, orig_c, alt_h, alt_c, changes, assigned, generat
         reasons.append(f"content similarity {ratio_c:.2f} is low")
     if change_type not in CHANGE_TYPES:
         reasons.append(f"change type is {change_type}")
-    if n_facts > MAX_FACTS:
+    if n_facts > MAX_FACTS and not (change_type in REWORDED_TYPES and VERIFY_CHANGES):
         reasons.append(f"{n_facts} different new values (more than {MAX_FACTS} fact changed?)")
     record = {**base, "status": "ok", "change_type": change_type, "clean": not reasons,
               "original": {"headline": orig_h, "content": orig_c},
@@ -1113,11 +1129,15 @@ def export_all():
                                        "pairs where Gemini used the assigned type",
                                        "pairs where the headline was also changed",
                                        "pairs whose type the checker confirmed",
+                                       "pairs relabelled to the checker's type",
+                                       "pairs whose changed fact the checker called central",
                                        "attempts rejected by the type/central check", "pairs reused from v2",
                                        "extra or flagged pairs (Review sheet)", "failed attempts"],
                            "value": [len(core), sum(quotas.values()), len(core), len(core), assigned_ok,
                                      sum(r["original"]["headline"] != r["altered"]["headline"] for r in core),
                                      sum(bool(r["qa"].get("type_agreed")) for r in core),
+                                     sum(bool(r["qa"].get("relabelled_from")) for r in core),
+                                     sum(bool(r["qa"].get("verify_central")) for r in core),
                                      sum("type check" in (r["qa"].get("review_reason") or "") for r in ok),
                                      sum(bool(r["generation"].get("reused_from")) for r in core),
                                      len(extra), len(failed)]})
