@@ -126,7 +126,7 @@ REQUESTS_PER_MINUTE = 12          # raise this if your Vertex AI quota allows (f
 MAX_RETRIES = 4
 MIN_SIMILARITY = 0.85
 EXCEL_CELL_LIMIT = 32000
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v3.1"            # v3.1: the changed fact must be central to the story
 
 COL = dict(source="Source", timestamp="Timestamp", headline="Headline", content="News Content",
            url="URL", category="Category")
@@ -140,11 +140,14 @@ Rules:
 1. Change only that one fact. Do not change the writing style, tone, length or structure.
 2. Everything else in the headline and content must stay IDENTICAL to the original, character for character, including punctuation and line breaks.
 3. The change must be plausible and realistic, not absurd, and it must matter to the story.
-4. If the same fact appears more than once (for example in the headline and in the content), change every occurrence in the same way so the article stays consistent. Log each occurrence as a separate entry with field "headline" or "content".
+   Choose the fact that is CENTRAL to the story: preferably part of the main claim in the headline or the first sentence.
+   Do NOT choose a minor detail such as a time of day, a background date, a side remark, a secondary person or a number that does not affect the main point.
+   A reader who knows the real story should see that the altered article reports it wrongly.
+4. If the same fact appears more than once (for example in the headline and in the content), change every occurrence in the same way so the article stays consistent. If the fact appears in the headline, the headline MUST be changed too. Keep the correct Sinhala grammatical endings for each occurrence. Log each occurrence as a separate entry with field "headline" or "content".
 5. Do not add notes, warnings or disclaimers to the article.
 6. In "changes", log EVERY edit: field ("headline" or "content"), change_type (always "{ctype}"), original_text (copied exactly from the original), altered_text (copied exactly from your altered version) and a short explanation in English (maximum 15 words).
 7. original_text and altered_text must be short spans (only the changed words), not whole sentences.
-8. If the article has no fact of type {ctype} that matters to the story, set "possible" to false, return the original headline and content unchanged and leave "changes" empty.
+8. If the article has no CENTRAL fact of type {ctype} (only minor details of that type), set "possible" to false, return the original headline and content unchanged and leave "changes" empty.
 
 Headline:
 {headline}
@@ -776,6 +779,48 @@ def build_record(row, result, assigned, model_name):
                          {"headline": raw_h, "content": raw_c} if format_drift else None)
 
 
+def _fact_norm(text):
+    t = ZERO_WIDTH.sub("", unicodedata.normalize("NFC", text or "")).lower()
+    return re.sub(r"\s+", " ", re.sub(r"[\"'“”‘’.,;:!?()]", " ", t)).strip()
+
+
+def _same_fact(a, b):
+    """True when two new values are forms of the same value, e.g. 'නේමාර්' / 'නේමාර්ට' (case ending),
+    'නේමාර්' / 'ලියොනල් නේමාර්' (short / long form). Numbers must match exactly ('06' and '07' are two facts)."""
+    a, b = _fact_norm(a), _fact_norm(b)
+    if a == b:
+        return True
+    da, db = re.findall(r"\d+", a), re.findall(r"\d+", b)
+    if da or db:
+        if da != db:
+            return False
+        a, b = re.sub(r"\d+", " ", a).strip(), re.sub(r"\d+", " ", b).strip()
+        if not a or not b or a == b:
+            return True
+    short, long_ = sorted((a, b), key=len)
+    if len(short) >= 2 and short in long_:
+        return True
+    common = 0                                                      # shared stem with a different ending
+    for x, y in zip(short, long_):
+        if x != y:
+            break
+        common += 1
+    return len(short) >= 4 and common >= 0.8 * len(short)
+
+
+def count_facts(values):
+    """Number of different facts among the new values (values that are forms of each other are grouped)."""
+    groups = []
+    for v in values:
+        for g in groups:
+            if any(_same_fact(v, w) for w in g):
+                g.append(v)
+                break
+        else:
+            groups.append([v])
+    return len(groups)
+
+
 def finish_record(base, orig_h, orig_c, alt_h, alt_c, changes, assigned, generation, llm_raw):
     regions_c, ratio_c = diff_regions(orig_c, alt_c)
     regions_h, _ = diff_regions(orig_h, alt_h)
@@ -783,7 +828,7 @@ def finish_record(base, orig_h, orig_c, alt_h, alt_c, changes, assigned, generat
                 count_unlogged(regions_h, [c for c in changes if c["field"] == "headline"]))
     types = {c["change_type"] for c in changes}
     change_type = types.pop() if len(types) == 1 else ("MIXED" if types else "NONE")
-    n_facts = len({ws(c["altered_text"]) for c in changes})        # every occurrence of one fact shares the new value
+    n_facts = count_facts([c["altered_text"] for c in changes])    # forms of one new value count as one fact
     all_verified = bool(changes) and all(c["verified"] for c in changes)
     reasons = []
     if not changes:
@@ -804,6 +849,7 @@ def finish_record(base, orig_h, orig_c, alt_h, alt_c, changes, assigned, generat
               "changes": changes,
               "qa": {"n_changes": len(changes), "n_facts": n_facts, "all_changes_verified": all_verified,
                      "unlogged_diff_regions": unlogged, "content_similarity": round(ratio_c, 4),
+                     "headline_changed": alt_h != orig_h,
                      "assigned_type": assigned, "type_matches_assignment": change_type == assigned,
                      "format_drift_fixed": bool(llm_raw), "needs_review": bool(reasons),
                      "review_reason": "; ".join(reasons)},
@@ -987,9 +1033,11 @@ def export_all():
     splits = flat_df[flat_df.label == "FALSE"].groupby(["split", "topic"]).size().unstack(fill_value=0)
     assigned_ok = sum(r["change_type"] == r["assigned_type"] for r in core)
     totals = pd.DataFrame({"measure": ["pairs in the balanced dataset", "target pairs", "CREDIBLE rows", "FALSE rows",
-                                       "pairs where Gemini used the assigned type", "pairs reused from v2",
+                                       "pairs where Gemini used the assigned type",
+                                       "pairs where the headline was also changed", "pairs reused from v2",
                                        "extra or flagged pairs (Review sheet)", "failed attempts"],
                            "value": [len(core), sum(quotas.values()), len(core), len(core), assigned_ok,
+                                     sum(r["original"]["headline"] != r["altered"]["headline"] for r in core),
                                      sum(bool(r["generation"].get("reused_from")) for r in core),
                                      len(extra), len(failed)]})
     fail_df = pd.DataFrame([{"pair_id": r["pair_id"], "topic": r.get("topic"), "assigned_type": r.get("assigned_type"),
@@ -1127,14 +1175,17 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
                 print(f"  {t:18s} {have[t]:7,d} / {want[t]:,}" + ("" if have[t] >= want[t] else "   <-- SHORT"))
             plan, shortfall = make_plan(pool, topics, quotas, load_progress())
             if limit:
-                print("Test run (--limit): plan.json is NOT saved, so the full run will label enough topics and plan properly.")
-                shortfall = {}
+                print("Test run (--limit): only a few articles per topic were labelled, so the shortfall check is skipped.\n"
+                      "plan.json is NOT saved; the full run will label enough topics and plan properly.")
+                shortfall = None
             else:
                 with open(plan_file, "w", encoding="utf-8") as f:
                     json.dump(plan, f)
             print_grid("Target pairs per topic x change type:", quotas)
             print_grid("Already done (clean pairs):", clean_counts(load_progress()))
-            if shortfall:
+            if shortfall is None:
+                pass
+            elif shortfall:
                 print(f"\nNot enough suitable candidates for {len(shortfall)} cell(s): {shortfall}\n"
                       f"Run again WITHOUT --skip-labelling to label more articles (or raise POOL_SIZE), "
                       f"delete plan.json, and continue. Finished work is kept.")
