@@ -605,11 +605,12 @@ class GeminiClient:
         """One JSON request with retries. Returns the parsed JSON, or {"_error": ...}."""
         last_error = "unknown error"
         attempt, net_wait, net_down_since = 0, 30, None
+        use_schema = self.use_schema                                # schema is dropped only for THIS request, if ever
         while attempt < MAX_RETRIES:
             self._throttle()
             try:
                 cfg = dict(response_mime_type="application/json", temperature=temperature)
-                if self.use_schema:
+                if use_schema:
                     cfg["response_schema"] = schema
                 resp = self.client.models.generate_content(
                     model=model or self.model, contents=prompt, config=self.types.GenerateContentConfig(**cfg))
@@ -623,7 +624,12 @@ class GeminiClient:
                     print(f"    internet is back after {time.time() - net_down_since:.0f}s; continuing", flush=True)
                 if cand is None or reason != "STOP":
                     return {"_error": f"blocked or incomplete (finish_reason={reason})"}
-                return json.loads(resp.text)
+                data = json.loads(resp.text)
+                if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+                    data = data[0]                                  # Gemini sometimes wraps the object in a list
+                if not isinstance(data, dict):
+                    return {"_error": f"unexpected JSON shape ({type(data).__name__})"}
+                return data
             except Exception as e:
                 last_error = f"{type(e).__name__}: {e}"
                 msg = last_error.lower()
@@ -642,8 +648,9 @@ class GeminiClient:
                     net_wait = min(net_wait * 2, 300)
                     continue
                 attempt += 1
-                if self.use_schema and ("schema" in msg or "invalid_argument" in msg or "400" in msg):
-                    self.use_schema = False
+                if use_schema and "schema" in msg:
+                    print(f"    schema rejected for one request, retrying it without schema: {last_error[:150]}", flush=True)
+                    use_schema = False
                     continue
                 if "429" in msg or "quota" in msg or "rate" in msg or "503" in msg or "overloaded" in msg:
                     self._ok_streak = 0
