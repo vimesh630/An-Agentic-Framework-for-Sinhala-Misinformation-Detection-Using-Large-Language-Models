@@ -547,6 +547,22 @@ class FatalApiError(Exception):
     """An error that retrying cannot fix: no credit, bad key or credentials, wrong model name."""
 
 
+class NetworkDownError(Exception):
+    """The internet was down for longer than NETWORK_WAIT_MAX seconds."""
+
+
+NETWORK_HINTS = ("getaddrinfo", "connecterror", "connecttimeout", "readtimeout", "remoteprotocolerror",
+                 "server disconnected", "connection reset", "connection aborted", "connection refused",
+                 "winerror 10060", "winerror 10054", "winerror 10053", "temporary failure in name resolution",
+                 "name or service not known", "max retries exceeded", "timed out")
+NETWORK_WAIT_MAX = 2 * 60 * 60     # keep waiting for the internet for up to 2 hours, then stop safely
+
+
+def is_network_error(message):
+    msg = message.lower()
+    return any(h in msg for h in NETWORK_HINTS)
+
+
 FATAL_HINTS = ("prepayment credits", "credits are depleted", "default credentials", "api key not valid",
                "api_key_invalid", "permission_denied", "unauthenticated")
 
@@ -588,7 +604,8 @@ class GeminiClient:
     def call_json(self, prompt, schema, temperature, model=None):
         """One JSON request with retries. Returns the parsed JSON, or {"_error": ...}."""
         last_error = "unknown error"
-        for attempt in range(MAX_RETRIES):
+        attempt, net_wait, net_down_since = 0, 30, None
+        while attempt < MAX_RETRIES:
             self._throttle()
             try:
                 cfg = dict(response_mime_type="application/json", temperature=temperature)
@@ -602,6 +619,8 @@ class GeminiClient:
                 if self._ok_streak >= 20 and self.rpm < REQUESTS_PER_MINUTE:
                     self.rpm = min(REQUESTS_PER_MINUTE, self.rpm + 1)
                     self._ok_streak = 0
+                if net_down_since:
+                    print(f"    internet is back after {time.time() - net_down_since:.0f}s; continuing", flush=True)
                 if cand is None or reason != "STOP":
                     return {"_error": f"blocked or incomplete (finish_reason={reason})"}
                 return json.loads(resp.text)
@@ -610,17 +629,30 @@ class GeminiClient:
                 msg = last_error.lower()
                 if is_fatal_api_error(last_error):
                     raise FatalApiError(last_error[:300])
+                if is_network_error(last_error):
+                    # no internet: wait and try the SAME request again; this does not use up a retry, so no
+                    # article is marked as failed just because the connection dropped
+                    net_down_since = net_down_since or time.time()
+                    down = time.time() - net_down_since
+                    if down > NETWORK_WAIT_MAX:
+                        raise NetworkDownError(f"no internet for {down / 60:.0f} minutes ({last_error[:150]})")
+                    print(f"    network problem ({type(e).__name__}); waiting {net_wait}s, "
+                          f"down for {down / 60:.1f} min so far", flush=True)
+                    time.sleep(net_wait)
+                    net_wait = min(net_wait * 2, 300)
+                    continue
+                attempt += 1
                 if self.use_schema and ("schema" in msg or "invalid_argument" in msg or "400" in msg):
                     self.use_schema = False
                     continue
                 if "429" in msg or "quota" in msg or "rate" in msg or "503" in msg or "overloaded" in msg:
                     self._ok_streak = 0
                     self.rpm = max(2.0, self.rpm * 0.7)
-                    wait = min(60 * (attempt + 1), 240)
-                    print(f"    rate-limited; waiting {wait}s (retry {attempt + 1}/{MAX_RETRIES}), now {self.rpm:.1f}/min", flush=True)
+                    wait = min(60 * attempt, 240)
+                    print(f"    rate-limited; waiting {wait}s (retry {attempt}/{MAX_RETRIES}), now {self.rpm:.1f}/min", flush=True)
                     time.sleep(wait)
                 else:
-                    time.sleep(2 ** attempt)
+                    time.sleep(2 ** (attempt - 1))
         return {"_error": f"retries exhausted ({last_error[:200]})"}
 
     def alter(self, headline, content, ctype):
@@ -1302,6 +1334,8 @@ def main(plan_only=False, limit=None, export_only=False, import_path=None, skip_
     except FatalApiError as e:
         print(f"\nSTOPPED: {e}\nThis cannot be fixed by retrying (check credit, credentials, project and MODEL_NAME). "
               f"Everything finished so far is saved; fix it and run again.")
+    except NetworkDownError as e:
+        print(f"\nSTOPPED: {e}\nEverything finished so far is saved. Fix the connection and run the same command again.")
     except KeyboardInterrupt:
         print("\nStopped. Everything finished so far is saved; run again to continue.")
     except Exception:
