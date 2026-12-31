@@ -1,0 +1,4 @@
+# Only needed to search on the laptop. Colab already has most of these.
+numpy
+faiss-cpu
+sentence-transformers
