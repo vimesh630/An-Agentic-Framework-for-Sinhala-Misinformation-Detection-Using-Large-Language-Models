@@ -12,17 +12,17 @@ A pair is STRONG when all of these are true:
   4. it is realistic, natural Sinhala, and only one fact is false
 
 Run in this order (same .env and gcloud login as before)
-  1. python finalize_dataset_a.py --test 24 --model gemini-3.1-flash-lite     the model used until now
-     python finalize_dataset_a.py --test 24 --model gemini-3.8-flash          a stronger model, SAME 24 articles
+  1. python dataset_builder/finalize_dataset_a.py --test 24 --model gemini-3.1-flash-lite     the model used until now
+     python dataset_builder/finalize_dataset_a.py --test 24 --model gemini-3.8-flash          a stronger model, SAME 24 articles
         Read the test_*.xlsx files in dataset_v4_output, fill in STRONG (y/n), and choose the better model.
         Add --types DATE_TIME,QUOTE_ATTRIBUTION to see whether the hardest change types can be filled at all.
         If a model is "not found", add --location global, or copy its exact name from the Vertex AI Model Garden.
-  2. python finalize_dataset_a.py --fill --six --model <chosen> --budget 5     make new pairs, stop at about 5 dollars
+  2. python dataset_builder/finalize_dataset_a.py --fill --six --model <chosen> --budget 5     make new pairs, stop at about 5 dollars
         Repeat with a larger budget until every cell is full. Leave out --six for the original eight change types.
         Add --flexible for equal topics with change types only as equal as the news allows (none above 25% of a topic).
         The choice is remembered in flexible.txt; delete that small file to go back to equal cells.
-  3. (optional) python finalize_dataset_a.py --judge --model <chosen>          also use strong pairs from the old dataset
-  4. python finalize_dataset_a.py --export                      final files + hand_review.xlsx (240 pairs, 100 topics)
+  3. (optional) python dataset_builder/finalize_dataset_a.py --judge --model <chosen>          also use strong pairs from the old dataset
+  4. python dataset_builder/finalize_dataset_a.py --export                      final files + hand_review.xlsx (240 pairs, 100 topics)
   5. Fill in hand_review.xlsx, then run --export again: pairs with KEEP = n are replaced by spare pairs
   --status shows the counts at any time without calling Gemini. Ctrl+C is safe; run the same command to continue.
 Saving money: --flex (half price, slower), --think low (less hidden thinking), --check-model gemini-3.1-flash-lite.
