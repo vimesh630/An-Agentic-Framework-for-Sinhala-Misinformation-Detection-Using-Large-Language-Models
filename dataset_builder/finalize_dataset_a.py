@@ -17,8 +17,9 @@ Run in this order (same .env and gcloud login as before)
         Read the test_*.xlsx files in dataset_v4_output, fill in STRONG (y/n), and choose the better model.
         Add --types DATE_TIME,QUOTE_ATTRIBUTION to see whether the hardest change types can be filled at all.
         If a model is "not found", add --location global, or copy its exact name from the Vertex AI Model Garden.
-  2. python finalize_dataset_a.py --judge --model <chosen>      find the strong pairs in the old dataset
-  3. python finalize_dataset_a.py --fill  --model <chosen>      make new pairs until every cell is full
+  2. python finalize_dataset_a.py --fill --six --model <chosen> --budget 5     make new pairs, stop at about 5 dollars
+        Repeat with a larger budget until every cell is full. Leave out --six for the original eight change types.
+  3. (optional) python finalize_dataset_a.py --judge --model <chosen>          also use strong pairs from the old dataset
   4. python finalize_dataset_a.py --export                      final files + hand_review.xlsx (240 pairs, 100 topics)
   5. Fill in hand_review.xlsx, then run --export again: pairs with KEEP = n are replaced by spare pairs
   --status shows the counts at any time without calling Gemini. Ctrl+C is safe; run the same command to continue.
@@ -41,14 +42,16 @@ import build_dataset_v2 as B
 
 OLD_DIR = B.OUTPUT_DIR
 NEW_DIR = os.path.join(os.path.dirname(os.path.abspath(OLD_DIR)), "dataset_v4_output")
-B.PROMPT_VERSION = "v4.1"
+B.PROMPT_VERSION = "v4.2"
 NEAR_DUP = 0.90              # same limit as in the methodology chapter
 SPARE = 5                    # extra good pairs per cell, to replace pairs dropped in the hand review
 VALUE_CAP = 12               # a new value used more often than this (per change type) goes on the avoid list
+PRICE_IN, PRICE_OUT = 0.75, 3.75   # Gemini 3.8 Flash, US dollars per million tokens, until 31 December 2026
 MIN_SIMILARITY = 0.70        # lower than before (0.85): sentences that depend on the changed fact must change too
 TYPES_OFFERED = 5            # change types the model may choose from for one article
 MAX_EDITS = 8                # an alteration that needs more rewritten sentences than this is refused
 LEAD_CHARS = 200             # "first lines" of the article
+SIX = False                  # True = six change types: no DATE_TIME, and "who said it" belongs to PERSON or ORGANISATION
 SPEAKER_TYPES = ("PERSON", "ORGANISATION", "LOCATION")
 
 MAKE_PROMPT = """You help to build a research dataset for detecting misinformation in Sinhala news.
@@ -106,11 +109,10 @@ Content:
 Answer:
 - conflict: true if two parts of the article (the headline counts too) cannot both be true, for example the headline says someone survived but the text speaks of the dead man, a statement is given to one person but the text then names another as the speaker, a city is placed in the wrong country, or a reason fits the opposite of what is reported. A small gap or an unusual event is not a conflict.
 - conflict_quote: the two parts that disagree, copied from the article (empty if none)
-- natural: true if every sentence is grammatical, natural Sinhala
 - absurd: true if no reader would believe it, for example a sportsman or politician in a role that makes no sense
 - reason: maximum 15 words in English
 """
-READ_SCHEMA = _schema(conflict=_b, conflict_quote=_s, natural=_b, absurd=_b, reason=_s)
+READ_SCHEMA = _schema(conflict=_b, conflict_quote=_s, absurd=_b, reason=_s)
 
 COMPARE_PROMPT = """You are checking one pair of a Sinhala misinformation dataset: a real article and a version that was altered on purpose.
 The altered version is SUPPOSED to be factually wrong. Being wrong is not a fault.
@@ -127,21 +129,36 @@ ALTERED content: {altered_content}
 
 Changed parts (original -> altered):
 {changes_block}
-
+{conflict_note}
 Answer in this order:
 - is_speaker: true if the changed person, body or place is the SOURCE of a statement: the one who says, announces, reports, warns or claims something
-- change_type: the ONE type that fits best. If is_speaker is true, use QUOTE_ATTRIBUTION, even when a name of a person or organisation was changed.
+- change_type: the ONE type that fits best.{speaker_rule}
 - one_fact: true if one fact is false and all other edits only follow from it
 - really_false: true if the altered main statement cannot be true when the original is true. False if it says the same thing in other words, or both could be true.
 - main_point: true if the wrong fact is what a reader would remember from the story. False if it is a detail.
+- natural: true if the CHANGED parts are grammatical, natural Sinhala. Ignore typing errors that are already in the original.
+- new_conflict: true if the altered version contradicts itself in a way that the original does not
 - reason: maximum 15 words in English
 """
-COMPARE_SCHEMA = _schema(is_speaker=_b, change_type=_s, one_fact=_b, really_false=_b, main_point=_b, reason=_s)
+COMPARE_SCHEMA = _schema(is_speaker=_b, change_type=_s, one_fact=_b, really_false=_b, main_point=_b,
+                         natural=_b, new_conflict=_b, reason=_s)
 
 
 # ---------------------------------------------------------------------------------------------- small helpers
 def new(name):
     return os.path.join(NEW_DIR, name)
+
+
+def use_six_types():
+    """Six change types instead of eight. The quotas of all cells follow from B.CHANGE_TYPES."""
+    global SIX
+    SIX = True
+    for k in ("DATE_TIME", "QUOTE_ATTRIBUTION"):
+        B.CHANGE_TYPES.pop(k, None)
+    B.CHANGE_TYPES["PERSON"] = ("the identity of the person at the centre of the story: who did it, who it happened to, or who made "
+                                "the statement (not a nationality or a group)")
+    B.CHANGE_TYPES["ORGANISATION"] = ("the organisation, party, company, ministry or institution at the centre of the story: which one did it, "
+                                      "or which one announced it (a country is LOCATION)")
 
 
 _write_lock = threading.Lock()
@@ -185,9 +202,12 @@ class Client(B.GeminiClient):
             self._next = start + 60.0 / self.rpm
         time.sleep(max(0.0, start - time.time()))
 
+    def cost(self):
+        return (self.tokens["input"] * PRICE_IN + self.tokens["output"] * PRICE_OUT) / 1e6
+
     def usage(self):
         t = self.tokens
-        return f"Used {t['requests']:,} requests, {t['input']:,} input tokens and {t['output']:,} output tokens (thinking included)."
+        return f"About ${self.cost():.2f} at ${PRICE_IN} / ${PRICE_OUT} per million tokens. Used {t['requests']:,} requests, {t['input']:,} input tokens and {t['output']:,} output tokens (thinking included)."
 
 
 def in_parallel(work, items, workers):
@@ -241,12 +261,16 @@ def judge(client, r):
     if "_error" in read or not all(k in read for k in READ_SCHEMA["required"]):
         return None, read.get("_error", "incomplete answer")
     out = {"read": read}
-    if read["conflict"] or read["absurd"] or not read["natural"]:
+    if read["absurd"]:
         return out, None                                            # already weak: the second request is not needed
+    note = ("\nAn editor who saw only the altered version reported this conflict: " + str(read["conflict_quote"])[:400] +
+            "\nCheck whether the changes caused it, or whether it is already in the original.\n") if read["conflict"] else ""
     changes = "\n".join(f'- [{c["field"]}] "{c["original_text"]}" -> "{c["altered_text"]}"' for c in r["changes"][:12])
     comp = client.call_json(COMPARE_PROMPT.format(
         types_block=types_text(), headline=o["headline"], content=o["content"], altered_headline=a["headline"],
-        altered_content=a["content"], changes_block=changes), COMPARE_SCHEMA, temperature=0.0)
+        altered_content=a["content"], changes_block=changes, conflict_note=note,
+        speaker_rule="" if SIX else " If is_speaker is true, use QUOTE_ATTRIBUTION, even when a name of a person or organisation was changed."),
+        COMPARE_SCHEMA, temperature=0.0)
     if "_error" in comp or not all(k in comp for k in COMPARE_SCHEMA["required"]):
         return None, comp.get("_error", "incomplete answer")
     comp["change_type"] = str(comp["change_type"]).strip().upper()
@@ -257,16 +281,13 @@ def judge(client, r):
 def verdict(ans):
     """(final change type, None) for a strong pair, else (type or None, why it is weak)."""
     read, comp = ans["read"], ans.get("compare")
-    if read["conflict"]:
-        return None, "contradicts itself"
     if read["absurd"]:
         return None, "not believable"
-    if not read["natural"]:
-        return None, "not natural Sinhala"
     t = comp["change_type"]
-    if comp["is_speaker"] and t in SPEAKER_TYPES:
+    if not SIX and comp["is_speaker"] and t in SPEAKER_TYPES:
         t = "QUOTE_ATTRIBUTION"
-    for ok, why in ((t in B.CHANGE_TYPES, "no valid change type"), (comp["really_false"], "not really false"),
+    for ok, why in ((not comp["new_conflict"], "contradicts itself"), (comp["natural"], "not natural Sinhala"),
+                    (t in B.CHANGE_TYPES, "no valid change type"), (comp["really_false"], "not really false"),
                     (comp["main_point"], "only a detail"), (comp["one_fact"], "more than one fact")):
         if not ok:
             return t, why
@@ -386,7 +407,7 @@ def make_pair(client, row, types, avoid):
     if ratio < MIN_SIMILARITY:
         return failed(f"content similarity {ratio:.2f} is low")
     return {**base, "status": "ok", "change_type": ctype, "clean": True, "original": original, "altered": altered, "changes": changes,
-            "main_claim": res.get("main_claim", ""), "false_claim": res.get("false_claim", ""),
+            "types": len(B.CHANGE_TYPES), "main_claim": res.get("main_claim", ""), "false_claim": res.get("false_claim", ""),
             "qa": {"n_changes": len(changes), "n_facts": 1, "all_changes_verified": True, "unlogged_diff_regions": 0,
                    "content_similarity": round(ratio, 4), "headline_changed": alt_h != head, "assigned_type": ctype,
                    "format_drift_fixed": False},
@@ -554,12 +575,10 @@ def fetch_more(client, topic, wanted, topics, have):
         B.OUTPUT_DIR = OLD_DIR
 
 
-def fill(client, workers, limit):
+def fill(client, workers, limit, budget):
     quotas = B.cell_quotas()
-    judged = load_judged()
-    waiting = sum(worth_judging(r) for p, r in load_old().items() if p not in judged)
-    if waiting > 50 and not limit:
-        sys.exit(f"{waiting:,} old pairs are not judged yet. Run --judge first, or you will pay for pairs you may already have.")
+    if not load_judged():
+        print("No old pairs are used: every pair will be new, from one model and one prompt.")
     ok, rows = good_pairs()
     _, _, used, _ = select(ok, quotas)
     need = {c: q + SPARE - used[c] for c, q in quotas.items() if used[c] < q}
@@ -585,6 +604,9 @@ def fill(client, workers, limit):
     next_note = 50
     refills = Counter()
     while any(n > 0 for n in need.values()):
+        if client.cost() >= budget:
+            print(f"Stopped: this run reached the budget of ${budget:.2f}. Run the same command to continue.")
+            break
         batch, avoid = [], avoid_list(rows)
         waiting_types = Counter()                                   # articles in this batch already aimed at a cell
         for _ in range(workers * 4):
@@ -640,10 +662,12 @@ def fill(client, workers, limit):
                         need[cell] -= 1
         if tried >= next_note:
             next_note = tried + 50
-            print(f"  {tried:,} articles tried, {made:,} strong pairs made, {sum(max(0, n) for n in need.values()):,} of {total:,} still to make", flush=True)
+            print(f"  {tried:,} articles tried, {made:,} strong pairs made, {sum(max(0, n) for n in need.values()):,} of {total:,} still to make, about ${client.cost():.2f}", flush=True)
     short = {f"{t} / {k}": n for (t, k), n in need.items() if n > 0}
     if not short:
         print("Every cell is full. Run --export.")
+    elif client.cost() >= budget:
+        print(f"{tried:,} articles tried, {made:,} strong pairs made. Still short: {sum(short.values()):,}.")
     elif limit:
         print(f"Stopped after {tried} articles (--limit): {made} strong pairs.")
     else:
@@ -675,7 +699,7 @@ def test(client, n, workers, only):
         idx = by_topic[topic].pop(rng.randrange(len(by_topic[topic])))
         row = dict(articles[idx], article_id="NS%07d" % idx, topic=topic)
         elig = B.eligibility(row[B.COL["content"]])
-        offer = only or [k for k in types[j % 8:] + types[:j % 8] if B.can_try(k, elig)][:TYPES_OFFERED]
+        offer = only or [k for k in types[j % len(types):] + types[:j % len(types)] if B.can_try(k, elig)][:TYPES_OFFERED]
         jobs.append((row, offer))
     results = []
     for (row, offer), rec in in_parallel(lambda x: make_and_judge(client, x[0], x[1], []), jobs, workers):
@@ -692,7 +716,7 @@ def test(client, n, workers, only):
             "STRONG (y/n)": "", "WHY NOT": ""})
         print(f"  {len(results)}/{n} {row['article_id']}: {weak or 'STRONG'}", flush=True)
     results.sort(key=lambda r: (r["result"] != "STRONG", r["article"]))
-    name = "_".join([re.sub(r"[^A-Za-z0-9.-]+", "_", client.model)] + (only or []))
+    name = "_".join((["six"] if SIX else []) + [re.sub(r"[^A-Za-z0-9.-]+", "_", client.model)] + (only or []))
     path = new(f"test_{B.PROMPT_VERSION}_{name}.xlsx")
     use = pd.DataFrame({"measure": list(client.tokens), "value": list(client.tokens.values())})
     save_excel(path, {"Test": pd.DataFrame(results), "Usage": use})
@@ -743,8 +767,9 @@ def export(allow_partial):
     cells = defaultdict(list)
     for r in sorted(chosen, key=lambda r: r["pair_id"]):
         cells[(r["topic"], r["change_type"])].append(r)
-    pick = [r for c in cells.values() for r in rng.sample(c, min(5, len(c)))]
+    pick = [r for c in cells.values() for r in rng.sample(c, min(-(-240 // len(cells)), len(c)))]
     rng.shuffle(pick)
+    pick = pick[:240]
     review = pd.DataFrame([{
         "no": n, "pair_id": r["pair_id"], "topic": r["topic"], "change_type": r["change_type"],
         "false_claim": r.get("false_claim", ""),
@@ -776,6 +801,8 @@ def main():
         step.add_argument("--" + name, action="store_true")
     ap.add_argument("--model", default=B.MODEL_NAME, help="Gemini model for writing and checking")
     ap.add_argument("--types", help="with --test: offer only these change types, for example DATE_TIME,QUOTE_ATTRIBUTION")
+    ap.add_argument("--six", action="store_true", help="use six change types (no DATE_TIME; quotes count as PERSON or ORGANISATION)")
+    ap.add_argument("--budget", type=float, default=20.0, help="with --fill: stop this run at about this many US dollars (default 20)")
     ap.add_argument("--location", help="Vertex AI location, for example global")
     ap.add_argument("--limit", type=int, help="with --fill: stop after this many articles")
     ap.add_argument("--rpm", type=int, default=30, help="requests per minute (default 30)")
@@ -783,6 +810,13 @@ def main():
     ap.add_argument("--partial", action="store_true", help="with --export: export even if some cells are not full")
     a = ap.parse_args()
     os.makedirs(NEW_DIR, exist_ok=True)
+    marker = new("six_types.txt")                                   # remembers the choice for --fill, --status and --export
+    if a.six and a.fill:
+        if any(r.get("types") == 8 for r in load_made().values()):
+            sys.exit("This folder already has pairs made with eight types. Rename made.jsonl first, or run without --six.")
+        open(marker, "w").close()
+    if a.six or (os.path.exists(marker) and not a.test):
+        use_six_types()
     if a.status:
         status()
         return
@@ -801,7 +835,7 @@ def main():
         elif a.judge:
             judge_old(client, a.workers)
         else:
-            fill(client, a.workers, a.limit)
+            fill(client, a.workers, a.limit, a.budget)
     except KeyboardInterrupt:
         print("\nStopped. Finished work is saved; run the same command to continue.")
     except (B.FatalApiError, B.NetworkDownError) as e:
