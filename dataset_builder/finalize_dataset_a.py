@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 """
-Finish Dataset A: 10,000 pairs, equal in every topic x change-type cell
-======================================================================
+Finish Dataset A with STRONG pairs only: 10,000 pairs, equal in every topic x change-type cell
+=============================================================================================
 Uses build_dataset_v2.py (same folder) and READS dataset_v3_output. It never changes that folder.
-Everything new goes to dataset_v4_output, so you can always go back.
+Everything new goes to dataset_v4_output.
 
-Why this script exists
-  * The old checker labelled 1,951 quote-attribution attempts PERSON or ORGANISATION. In many of them the changed name
-    IS the speaker. The new check (v3.4) asks about the speaker directly.
-  * The new check also rejects changes that are not plausible, not natural Sinhala, or only a relative time word.
-  * When a cell has more pairs than it needs, pairs with a CENTRAL changed fact are taken first.
-  * Near-duplicate articles (Jaccard >= 0.9) are used only once, so a story cannot be in both train and test.
+A pair is STRONG when all of these are true:
+  1. the changed fact is the main point, and the headline or the first lines show it
+  2. the altered article agrees with itself from start to end (checked by a reader who sees ONLY the altered article)
+  3. the new statement is really false, not the same news in other words
+  4. it is realistic, natural Sinhala, and only one fact is false
 
 Run in this order (same .env and gcloud login as before)
-  1. python finalize_dataset_a.py --status                  counts only, no Gemini calls
-  2. python finalize_dataset_a.py --recheck --limit 60      small test; read dataset_v4_output/recheck_sample.xlsx
-  3. python finalize_dataset_a.py --recheck                 re-check every clean pair. Ctrl+C is safe; run again to continue
-  4. python finalize_dataset_a.py --fill --limit 20         small test of new pairs
-  5. python finalize_dataset_a.py --fill                    makes new pairs until every cell is full
-  6. python finalize_dataset_a.py --export                  final files + hand_review.xlsx (240 pairs, 100 topics)
-  7. Fill in hand_review.xlsx, then run --export once more: pairs with KEEP = n are replaced by spare pairs
-Speed: add --rpm 30 (or more) if your Vertex AI quota allows it. The default is REQUESTS_PER_MINUTE in the builder.
+  1. python finalize_dataset_a.py --test 24 --model gemini-3.1-flash-lite     the model used until now
+     python finalize_dataset_a.py --test 24 --model gemini-3.8-flash          a stronger model, SAME 24 articles
+        Read the test_*.xlsx files in dataset_v4_output, fill in STRONG (y/n), and choose the better model.
+        Add --types DATE_TIME,QUOTE_ATTRIBUTION to see whether the hardest change types can be filled at all.
+        If a model is "not found", add --location global, or copy its exact name from the Vertex AI Model Garden.
+  2. python finalize_dataset_a.py --judge --model <chosen>      find the strong pairs in the old dataset
+  3. python finalize_dataset_a.py --fill  --model <chosen>      make new pairs until every cell is full
+  4. python finalize_dataset_a.py --export                      final files + hand_review.xlsx (240 pairs, 100 topics)
+  5. Fill in hand_review.xlsx, then run --export again: pairs with KEEP = n are replaced by spare pairs
+  --status shows the counts at any time without calling Gemini. Ctrl+C is safe; run the same command to continue.
+Speed: --rpm = requests per minute, --workers = requests at the same time (default 6). Lower both if you see 429 errors.
 """
 import argparse
 import hashlib
@@ -29,65 +31,124 @@ import os
 import random
 import re
 import sys
+import threading
+import time
 import zlib
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import build_dataset_v2 as B
 
 OLD_DIR = B.OUTPUT_DIR
 NEW_DIR = os.path.join(os.path.dirname(os.path.abspath(OLD_DIR)), "dataset_v4_output")
-CHECK_VERSION = "v3.4"
-B.PROMPT_VERSION = "v3.4"
+B.PROMPT_VERSION = "v4.1"
 NEAR_DUP = 0.90              # same limit as in the methodology chapter
 SPARE = 5                    # extra good pairs per cell, to replace pairs dropped in the hand review
 VALUE_CAP = 12               # a new value used more often than this (per change type) goes on the avoid list
+MIN_SIMILARITY = 0.70        # lower than before (0.85): sentences that depend on the changed fact must change too
+TYPES_OFFERED = 5            # change types the model may choose from for one article
+MAX_EDITS = 8                # an alteration that needs more rewritten sentences than this is refused
+LEAD_CHARS = 200             # "first lines" of the article
 SPEAKER_TYPES = ("PERSON", "ORGANISATION", "LOCATION")
 
-EXTRA_RULES = """
-Extra rules:
-- The new value must be realistic for this exact story: same kind of person, body, place or number, and the same period. Never use a historical, fictional or absurd choice (for example a politician as a magistrate).
-- Replace the COMPLETE name, not only a part of it. Keep the title correct for the new person.
-- If the type is QUOTE_ATTRIBUTION: change WHO made the statement. The changed name must be the speaker or source of a statement in the article. If nobody is quoted or cited, set "possible" to false.
-- If the type is DATE_TIME: do not change relative words such as ඊයේ, අද or හෙට. Change a real date, day, month, year or length of time.
-- The altered sentence must be natural, grammatical Sinhala.
-{avoid}"""
+MAKE_PROMPT = """You help to build a research dataset for detecting misinformation in Sinhala news.
+Turn the real article below into a FALSE article that a careful reader would believe, and that reports the MAIN point of the story wrongly.
 
-CHECK_PROMPT = """You are checking one item of a Sinhala misinformation dataset. A real news article was altered to make it false.
-Judge the alteration INDEPENDENTLY.
+You may use ONE of these change types. Pick the one that fits the MAIN point of this story best:
+{types_block}
+
+Work in this order:
+1. Read the whole article. Decide what its main claim is: what a reader would remember.
+2. Choose ONE fact inside that main claim, of one of the types above. If no listed type fits the main claim, set "possible" to false. Do not settle for a side detail.
+3. Choose a new value that is WRONG but realistic for this exact story, place and year: the same kind of person, body, place, number or result. A person must hold a role in which they could really do or say this. Never an absurd or famous-for-something-else choice.
+4. Find EVERY sentence that states the fact or depends on it: other mentions, titles, pronouns, related places, totals, reasons, consequences, quotes. Rewrite each of them as little as possible, so that the finished article agrees with itself from start to end.
+   Examples: if the speaker changes, his title, party and every later mention must change too. If a rate goes down instead of up, the reason given for it must fit. If the country changes, the city must change too. If a man survives, nobody may investigate his death.
+5. The headline or the first sentence must show the wrong fact.
+6. If this needs more than {max_edits} rewritten sentences, or some sentence would still disagree, choose another fact, or set "possible" to false. A refused article is better than a weak one.
+
+Do not:
+- say the same news in other words ("today, the 30th" -> "December 30"). The new statement must be impossible if the original is true.
+- change relative words such as ඊයේ, අද or හෙට, or move the event to a time after the article was written.
+- simply add "not" to a sentence when the rest of the article still describes the event.
+- add notes, warnings, or new facts. Keep the style, the length and all other sentences the same.
+{avoid}
+Return:
+- possible: true or false
+- change_type: the type you used
+- main_claim and false_claim: one short English sentence each
+- edits: one entry for every changed sentence, with field ("headline" or "content"), original_sentence (copied EXACTLY from the article) and altered_sentence (natural, grammatical Sinhala)
+
+Headline:
+{headline}
+
+Content:
+{content}
+"""
+_b, _s = {"type": "BOOLEAN"}, {"type": "STRING"}
+
+
+def _schema(**props):
+    return {"type": "OBJECT", "properties": props, "required": list(props)}
+
+
+MAKE_SCHEMA = _schema(possible=_b, change_type=_s, main_claim=_s, false_claim=_s, edits={"type": "ARRAY", "items": _schema(
+    field=_s, original_sentence=_s, altered_sentence=_s)})
+
+READ_PROMPT = """Read this Sinhala news article as a careful editor.
+Do NOT use your own knowledge about whether the news is true. It does not matter here. Judge only whether the article agrees with ITSELF.
+
+Headline:
+{headline}
+
+Content:
+{content}
+
+Answer:
+- conflict: true if two parts of the article (the headline counts too) cannot both be true, for example the headline says someone survived but the text speaks of the dead man, a statement is given to one person but the text then names another as the speaker, a city is placed in the wrong country, or a reason fits the opposite of what is reported. A small gap or an unusual event is not a conflict.
+- conflict_quote: the two parts that disagree, copied from the article (empty if none)
+- natural: true if every sentence is grammatical, natural Sinhala
+- absurd: true if no reader would believe it, for example a sportsman or politician in a role that makes no sense
+- reason: maximum 15 words in English
+"""
+READ_SCHEMA = _schema(conflict=_b, conflict_quote=_s, natural=_b, absurd=_b, reason=_s)
+
+COMPARE_PROMPT = """You are checking one pair of a Sinhala misinformation dataset: a real article and a version that was altered on purpose.
+The altered version is SUPPOSED to be factually wrong. Being wrong is not a fault.
 
 Change types:
 {types_block}
 - OTHER: none of the above
 
-Original headline:
-{headline}
+ORIGINAL headline: {headline}
+ORIGINAL content: {content}
 
-The changes, each with the original and the altered text around it:
+ALTERED headline: {altered_headline}
+ALTERED content: {altered_content}
+
+Changed parts (original -> altered):
 {changes_block}
 
 Answer in this order:
-- is_speaker: true if the changed person, body or place is the SOURCE of a statement in the article: the one who says, announces, reports, warns, claims or confirms something (often followed by පැවසීය, පවසයි, කියයි, ප්‍රකාශ කළේය, සඳහන් කළේය). False if they only did something or are only mentioned.
-- change_type: the ONE type that fits best. If is_speaker is true, the type is QUOTE_ATTRIBUTION, even when the change is a person's or organisation's name.
-- one_fact: true if all changes alter the SAME single fact.
-- central: true if the changed fact is part of the main point of the story, false if it is a minor detail.
-- plausible: true if a normal Sri Lankan reader could believe the altered version. False if it is absurd, impossible or contradicts the rest of the article.
-- natural: true if the altered text is grammatical, natural Sinhala.
-- relative_time: true if the only change is a relative time word (yesterday, today, tomorrow, last week).
-- reason: maximum 15 words in English.
+- is_speaker: true if the changed person, body or place is the SOURCE of a statement: the one who says, announces, reports, warns or claims something
+- change_type: the ONE type that fits best. If is_speaker is true, use QUOTE_ATTRIBUTION, even when a name of a person or organisation was changed.
+- one_fact: true if one fact is false and all other edits only follow from it
+- really_false: true if the altered main statement cannot be true when the original is true. False if it says the same thing in other words, or both could be true.
+- main_point: true if the wrong fact is what a reader would remember from the story. False if it is a detail.
+- reason: maximum 15 words in English
 """
-_b = {"type": "BOOLEAN"}
-CHECK_SCHEMA = {"type": "OBJECT", "properties": {
-    "is_speaker": _b, "change_type": {"type": "STRING"}, "one_fact": _b, "central": _b, "plausible": _b,
-    "natural": _b, "relative_time": _b, "reason": {"type": "STRING"}},
-    "required": ["is_speaker", "change_type", "one_fact", "central", "plausible", "natural", "relative_time", "reason"]}
+COMPARE_SCHEMA = _schema(is_speaker=_b, change_type=_s, one_fact=_b, really_false=_b, main_point=_b, reason=_s)
 
 
+# ---------------------------------------------------------------------------------------------- small helpers
 def new(name):
     return os.path.join(NEW_DIR, name)
 
 
+_write_lock = threading.Lock()
+
+
 def append(name, row):
-    with open(new(name), "a", encoding="utf-8") as f:
+    with _write_lock, open(new(name), "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
 
 
@@ -95,20 +156,65 @@ def md5(text):
     return hashlib.md5(text.encode()).hexdigest()
 
 
+def types_text(types=None):
+    return "\n".join(f"- {k}: {B.CHANGE_TYPES[k]}" for k in (types or B.CHANGE_TYPES))
+
+
+class Client(B.GeminiClient):
+    """The builder's client, made safe for several requests at the same time. It also counts tokens."""
+
+    def __init__(self, model):
+        super().__init__(model)
+        self._lock, self._next = threading.Lock(), 0.0
+        self.tokens = Counter()
+        real = self.client.models.generate_content
+
+        def counted(**kw):
+            resp = real(**kw)
+            u = getattr(resp, "usage_metadata", None)
+            with self._lock:
+                self.tokens["requests"] += 1
+                self.tokens["input"] += getattr(u, "prompt_token_count", 0) or 0
+                self.tokens["output"] += (getattr(u, "candidates_token_count", 0) or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
+            return resp
+        self.client.models.generate_content = counted
+
+    def _throttle(self):
+        with self._lock:
+            start = max(time.time(), self._next)
+            self._next = start + 60.0 / self.rpm
+        time.sleep(max(0.0, start - time.time()))
+
+    def usage(self):
+        t = self.tokens
+        return f"Used {t['requests']:,} requests, {t['input']:,} input tokens and {t['output']:,} output tokens (thinking included)."
+
+
+def in_parallel(work, items, workers):
+    """Run work(item) in several threads and give back (item, result) as they finish. Stops cleanly on an error."""
+    pool = ThreadPoolExecutor(workers)
+    jobs = {pool.submit(work, it): it for it in items}
+    try:
+        for j in as_completed(jobs):
+            yield jobs[j], j.result()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def load_old():
-    """Clean pairs of the first run, and every pair_id that was ever tried."""
+    """Clean pairs of the first run."""
     latest = {r["pair_id"]: r for r in B.read_jsonl(os.path.join(OLD_DIR, "progress.jsonl"))}
     if not latest:
         sys.exit(f"No progress.jsonl found in {OLD_DIR}")
-    return {p: r for p, r in latest.items() if r["status"] == "ok" and r.get("clean")}, set(latest)
+    return {p: r for p, r in latest.items() if r["status"] == "ok" and r.get("clean")}
 
 
-def load_checks():
-    return {r["pair_id"]: r for r in B.read_jsonl(new("recheck.jsonl"))}
+def load_judged():
+    return {r["pair_id"]: r for r in B.read_jsonl(new("judged.jsonl"))}
 
 
-def load_topup():
-    return {r["pair_id"]: r for r in B.read_jsonl(new("topup.jsonl"))}
+def load_made():
+    return {r["pair_id"]: r for r in B.read_jsonl(new("made.jsonl"))}
 
 
 def load_drops():
@@ -121,55 +227,180 @@ def load_drops():
     return set(df.loc[df["KEEP (y/n)"].fillna("").str.strip().str.lower().str.startswith("n"), "pair_id"])
 
 
-# ---------------------------------------------------------------------------------------------- the new check
-def check_pair(client, r):
-    lines = []
-    for c in r["changes"][:6]:
-        field = "headline" if c["field"] == "headline" else "content"
-        lines.append(f'- [{field}] "{c["original_text"]}" -> "{c["altered_text"]}"\n'
-                     f'  original: ...{B._context(r["original"][field], c["original_text"], 250)}...\n'
-                     f'  altered:  ...{B._context(r["altered"][field], c["altered_text"], 250)}...')
-    prompt = CHECK_PROMPT.format(types_block="\n".join(f"- {k}: {v}" for k, v in B.CHANGE_TYPES.items()),
-                                 headline=r["original"]["headline"], changes_block="\n".join(lines))
-    res = client.call_json(prompt, CHECK_SCHEMA, temperature=0.0)
-    if "_error" in res:
-        return None, res["_error"]
-    missing = [k for k in CHECK_SCHEMA["required"] if k not in res]
-    if missing:
-        return None, f"answer has no {missing}"
-    return dict(res, change_type=str(res["change_type"]).strip().upper(), check_version=CHECK_VERSION), None
+# ---------------------------------------------------------------------------------------------- judging a pair
+def shows_early(original, altered):
+    """The headline or the first lines are different."""
+    return (B.ws(original["headline"]) != B.ws(altered["headline"]) or
+            B.ws(original["content"])[:LEAD_CHARS] != B.ws(altered["content"])[:LEAD_CHARS])
 
 
-def judge(chk):
-    """(final change type, None) if the pair is good, else (type, reason for leaving it out)."""
-    t = chk["change_type"]
-    if chk["is_speaker"] and t in SPEAKER_TYPES:
+def judge(client, r):
+    """Two separate requests. Returns (answers, None) or (None, error)."""
+    a, o = r["altered"], r["original"]
+    read = client.call_json(READ_PROMPT.format(headline=a["headline"], content=a["content"]), READ_SCHEMA, temperature=0.0)
+    if "_error" in read or not all(k in read for k in READ_SCHEMA["required"]):
+        return None, read.get("_error", "incomplete answer")
+    out = {"read": read}
+    if read["conflict"] or read["absurd"] or not read["natural"]:
+        return out, None                                            # already weak: the second request is not needed
+    changes = "\n".join(f'- [{c["field"]}] "{c["original_text"]}" -> "{c["altered_text"]}"' for c in r["changes"][:12])
+    comp = client.call_json(COMPARE_PROMPT.format(
+        types_block=types_text(), headline=o["headline"], content=o["content"], altered_headline=a["headline"],
+        altered_content=a["content"], changes_block=changes), COMPARE_SCHEMA, temperature=0.0)
+    if "_error" in comp or not all(k in comp for k in COMPARE_SCHEMA["required"]):
+        return None, comp.get("_error", "incomplete answer")
+    comp["change_type"] = str(comp["change_type"]).strip().upper()
+    out["compare"] = comp
+    return out, None
+
+
+def verdict(ans):
+    """(final change type, None) for a strong pair, else (type or None, why it is weak)."""
+    read, comp = ans["read"], ans.get("compare")
+    if read["conflict"]:
+        return None, "contradicts itself"
+    if read["absurd"]:
+        return None, "not believable"
+    if not read["natural"]:
+        return None, "not natural Sinhala"
+    t = comp["change_type"]
+    if comp["is_speaker"] and t in SPEAKER_TYPES:
         t = "QUOTE_ATTRIBUTION"
-    if t not in B.CHANGE_TYPES:
-        return t, "no valid change type"
-    if not chk["one_fact"]:
-        return t, "more than one fact"
-    if not chk["plausible"]:
-        return t, "not plausible"
-    if not chk["natural"]:
-        return t, "not natural Sinhala"
-    if t == "DATE_TIME" and chk["relative_time"]:
-        return t, "only a relative time word"
+    for ok, why in ((t in B.CHANGE_TYPES, "no valid change type"), (comp["really_false"], "not really false"),
+                    (comp["main_point"], "only a detail"), (comp["one_fact"], "more than one fact")):
+        if not ok:
+            return t, why
     return t, None
 
 
-def with_check(r, chk):
-    """A copy of the pair with the new type and the new check stored in qa."""
-    t, bad = judge(chk)
-    qa = dict(r["qa"], recheck={k: v for k, v in chk.items() if k != "pair_id"}, verify_type=chk["change_type"],
-              verify_central=bool(chk["central"]), verify_one_fact=bool(chk["one_fact"]), verify_reason=chk["reason"],
-              type_agreed=chk["change_type"] == t, type_matches_assignment=r["assigned_type"] == t,
-              needs_review=bool(bad), review_reason=bad or "")
+def with_verdict(r, ans):
+    """A copy of the pair with the final type and the answers of both checks in qa."""
+    t, weak = verdict(ans)
+    t = t or r["change_type"]
+    comp = ans.get("compare") or {}
+    qa = dict(r["qa"], judge=ans, verify_type=comp.get("change_type"), verify_central=bool(comp.get("main_point")),
+              verify_one_fact=bool(comp.get("one_fact")), verify_reason=comp.get("reason") or ans["read"]["reason"],
+              type_agreed=comp.get("change_type") == t, type_matches_assignment=r["assigned_type"] == t,
+              needs_review=bool(weak), review_reason=weak or "")
+    qa.pop("relabelled_from", None)
     if t != r["assigned_type"]:
         qa["relabelled_from"] = r["assigned_type"]
-    else:
-        qa.pop("relabelled_from", None)
-    return dict(r, change_type=t, clean=not bad, qa=qa, changes=[dict(c, change_type=t) for c in r["changes"]])
+    return dict(r, change_type=t, clean=not weak, qa=qa, changes=[dict(c, change_type=t) for c in r["changes"]])
+
+
+# ---------------------------------------------------------------------------------------------- making a pair
+def put_back(original, altered):
+    """The original text with only the word changes of `altered` (keeps the original spacing).
+    Same idea as B.reconstruct, but a deleted part never glues the words around it together."""
+    ot, at, matcher = B._compare(original, altered)
+    out, pos = [], 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        new_part = altered[at[j1][1]:at[j2 - 1][2]] if j2 > j1 else ""
+        if i2 > i1:
+            start, end = ot[i1][1], ot[i2 - 1][2]
+            if not new_part and (start == 0 or original[start - 1].isspace()):
+                while end < len(original) and original[end] in " \t":
+                    end += 1
+        else:
+            start = end = ot[i1 - 1][2] if i1 > 0 else 0
+            glued = j1 > 0 and at[j1][1] == at[j1 - 1][2]           # for example a comma straight after a word
+            new_part = (new_part if glued else " " + new_part) if i1 > 0 else new_part + " "
+        out += [original[pos:start], new_part]
+        pos = end
+    return "".join(out) + original[pos:]
+
+
+def _key(token):
+    return B.ZERO_WIDTH.sub("", B.unicodedata.normalize("NFC", token))
+
+
+def apply_edits(text, edits):
+    """Put the rewritten sentences into the ORIGINAL text. Returns (new text, None) or (None, problem).
+    Sentences are matched word by word, so spaces and invisible joiners copied differently by the model do not matter."""
+    tokens = B._tokens(text)
+    keys = [_key(t[0]) for t in tokens]
+    spans = []
+    for e in edits:
+        want = [_key(t[0]) for t in B._tokens(str(e.get("original_sentence", "")))]
+        if not want or not str(e.get("altered_sentence", "")).strip():
+            return None, "an empty sentence in the edits"
+        n = len(want)
+        hits = [i for i in range(len(keys) - n + 1) if keys[i] == want[0] and keys[i:i + n] == want]
+        if not hits:
+            return None, "a sentence in the edits is not in the article"
+        for i in hits:
+            start, end = tokens[i][1], tokens[i + n - 1][2]
+            spans.append((start, end, put_back(text[start:end], str(e["altered_sentence"]).strip())))
+    spans.sort()
+    out, pos = [], 0
+    for start, end, value in spans:
+        if start < pos:
+            return None, "two edits overlap"
+        out += [text[pos:start], value]
+        pos = end
+    return "".join(out) + text[pos:], None
+
+
+def make_pair(client, row, types, avoid):
+    """One new pair, or a failed record with the reason. Not judged yet."""
+    pid, head, body = row["article_id"], row[B.COL["headline"]], row[B.COL["content"]]
+    base = {"pair_id": pid, "topic": row["topic"], "raw_category": row[B.COL["category"]], "source": row[B.COL["source"]],
+            "timestamp": str(row[B.COL["timestamp"]]), "url": row[B.COL["url"]], "assigned_type": None}
+
+    def failed(reason):
+        return {**base, "status": "failed", "reason": reason}
+    res = client.call_json(MAKE_PROMPT.format(
+        types_block=types_text(types), max_edits=MAX_EDITS, headline=head, content=body,
+        avoid=("- use these new values, they are used too often already: " + ", ".join(avoid)) if avoid else ""),
+        MAKE_SCHEMA, temperature=0.7)
+    if "_error" in res:
+        return failed("request failed: " + res["_error"])
+    ctype = str(res.get("change_type", "")).strip().upper()
+    edits = [e for e in res.get("edits") or [] if isinstance(e, dict)]
+    if not res.get("possible") or not edits:
+        return failed("no strong change possible (Gemini)")
+    if ctype not in types:
+        return failed(f"used a type that was not offered ({ctype})")
+    if len(edits) > MAX_EDITS + 1:
+        return failed("too many edits")
+    is_head = lambda e: str(e.get("field", "")).strip().lower() == "headline"
+    alt_h, err = apply_edits(head, [e for e in edits if is_head(e)])
+    if not err:
+        alt_c, err = apply_edits(body, [e for e in edits if not is_head(e)])
+    if err:
+        return failed(err)
+    base["assigned_type"] = ctype
+    changes = []
+    for field, before, after in (("headline", head, alt_h), ("content", body, alt_c)):
+        for o, a in B.diff_regions(before, after)[0]:
+            changes.append({"change_id": f"{pid}_c{len(changes) + 1}", "field": field, "change_type": ctype, "original_text": o,
+                            "altered_text": a, "explanation": str(res.get("false_claim", ""))[:300], "verified": True})
+    ratio = B.diff_regions(body, alt_c)[1]
+    original, altered = {"headline": head, "content": body}, {"headline": alt_h, "content": alt_c}
+    if not changes:
+        return failed("nothing changed")
+    if not shows_early(original, altered):
+        return failed("the change is not in the headline or the first lines")
+    if ratio < MIN_SIMILARITY:
+        return failed(f"content similarity {ratio:.2f} is low")
+    return {**base, "status": "ok", "change_type": ctype, "clean": True, "original": original, "altered": altered, "changes": changes,
+            "main_claim": res.get("main_claim", ""), "false_claim": res.get("false_claim", ""),
+            "qa": {"n_changes": len(changes), "n_facts": 1, "all_changes_verified": True, "unlogged_diff_regions": 0,
+                   "content_similarity": round(ratio, 4), "headline_changed": alt_h != head, "assigned_type": ctype,
+                   "format_drift_fixed": False},
+            "generation": {"model": client.model, "prompt_version": B.PROMPT_VERSION,
+                           "generated_at": B.datetime.now(B.timezone.utc).isoformat(timespec="seconds")}}
+
+
+def make_and_judge(client, row, types, avoid):
+    """Returns a finished record, or None when a request failed (the article can then be tried again later)."""
+    rec = make_pair(client, row, types, avoid)
+    if rec["status"] != "ok":
+        return None if rec["reason"].startswith("request failed") else rec
+    ans, err = judge(client, rec)
+    return None if err else with_verdict(rec, ans)
 
 
 # ---------------------------------------------------------------------------------------------- near-duplicates
@@ -210,18 +441,19 @@ class NearDup:
 
 # ---------------------------------------------------------------------------------------------- choosing pairs
 def good_pairs():
-    """Every pair that passed the new check, from both runs, best first: central facts first, then a fixed order."""
-    old, _ = load_old()
-    checks = load_checks()
-    rows = [with_check(old[p], c) for p, c in checks.items() if p in old] + \
-           [r for r in load_topup().values() if r["status"] == "ok"]
+    """All strong pairs, old and new, in a fixed order. A new version of an article wins over the old one."""
+    old, made = load_old(), load_made()
+    rows = {p: with_verdict(old[p], a["answers"]) for p, a in load_judged().items() if p in old}
+    for p, r in made.items():
+        if r["status"] == "ok" and (r["clean"] or p not in rows or not rows[p]["clean"]):
+            rows[p] = r
     drops = load_drops()
-    ok = [r for r in rows if r["clean"] and r["pair_id"] not in drops]
-    return sorted(ok, key=lambda r: (not r["qa"]["verify_central"], md5(r["pair_id"]))), rows
+    ok = [r for r in rows.values() if r["clean"] and r["pair_id"] not in drops]
+    return sorted(ok, key=lambda r: md5(r["pair_id"])), list(rows.values())
 
 
 def select(ok, quotas):
-    """Fill every cell up to its quota, using each story only once. Returns chosen, spare, number of near-duplicates."""
+    """Fill every cell up to its quota, using each story only once. Returns chosen, spare, counts, near-duplicates."""
     nd, chosen, spare, used, dups = NearDup(), [], [], Counter(), 0
     for r in ok:
         text = r["original"]["headline"] + " " + r["original"]["content"]
@@ -230,191 +462,192 @@ def select(ok, quotas):
             continue
         nd.add(r["pair_id"], text)
         cell = (r["topic"], r["change_type"])
-        if used[cell] < quotas[cell]:
-            chosen.append(r)
-        else:
-            spare.append(r)
+        (chosen if used[cell] < quotas[cell] else spare).append(r)
         used[cell] += 1
     return chosen, spare, used, dups
 
 
+def worth_judging(r):
+    """Cheap filter for old pairs: the old checker called the fact central, and the change shows early."""
+    return bool(r["qa"].get("verify_central")) and shows_early(r["original"], r["altered"])
+
+
 def status():
     quotas = B.cell_quotas()
-    old, _ = load_old()
-    checks = load_checks()
+    old, judged, made = load_old(), load_judged(), load_made()
+    todo = sum(worth_judging(r) for p, r in old.items() if p not in judged)
     ok, rows = good_pairs()
     chosen, spare, used, dups = select(ok, quotas)
-    bad = Counter(judge(c)[1] for c in checks.values() if judge(c)[1])
-    print(f"Clean pairs from the first run: {len(old):,}. Re-checked: {len(checks):,}. New pairs tried: {len(load_topup()):,}.")
-    if checks:
-        print(f"Left out by the new check: {sum(bad.values()):,} {dict(bad)}")
+    weak = Counter(verdict(a["answers"])[1] for a in judged.values())
+    print(f"Old pairs: {len(old):,}. Judged: {len(judged):,} ({weak.pop(None, 0):,} strong). Still worth judging: {todo:,}.")
+    if weak:
+        print("  weak old pairs:", dict(weak.most_common()))
+    if made:
+        why = Counter("strong" if r.get("clean") else r.get("reason") or r["qa"]["review_reason"] for r in made.values())
+        print(f"New pairs tried: {len(made):,}", dict(why.most_common(8)))
     print(f"Near-duplicate stories left out: {dups:,}. Dropped in your hand review: {len(load_drops()):,}")
-    B.print_grid("Good pairs ready (at most the target per cell):", {c: min(n, quotas[c]) for c, n in used.items()})
+    B.print_grid("Strong pairs ready (at most the target per cell):", {c: min(n, quotas[c]) for c, n in used.items()})
     short = {f"{t} / {k}": q - used[(t, k)] for (t, k), q in quotas.items() if used[(t, k)] < q}
     print(f"\n{len(chosen):,} of {sum(quotas.values()):,} pairs ready; {sum(short.values()):,} still needed in {len(short)} cells.")
-    if short and len(checks) == len(old):
-        print(json.dumps(short, indent=1))
     return chosen, spare, short
 
 
-# ---------------------------------------------------------------------------------------------- step: --recheck
-def recheck(client, limit):
-    old, _ = load_old()
-    done = load_checks()
-    todo = sorted((r for p, r in old.items() if p not in done), key=lambda r: md5("v4" + r["pair_id"]))
-    if limit:
-        todo = todo[:limit]
-    print(f"{len(done):,} already re-checked, {len(todo):,} to do now ({len(todo) / client.rpm / 60:.1f} hours at "
-          f"{client.rpm:.0f} requests per minute, if the API keeps up).")
-    failed_in_row, sample = 0, []
-    for n, r in enumerate(todo, 1):
-        chk, err = check_pair(client, r)
+# ---------------------------------------------------------------------------------------------- step: --judge
+def judge_old(client, workers):
+    judged = load_judged()
+    todo = sorted((r for p, r in load_old().items() if p not in judged and worth_judging(r)), key=lambda r: md5(r["pair_id"]))
+    print(f"{len(judged):,} old pairs judged already, {len(todo):,} to do. Pairs that change only a detail are skipped.")
+    strong = failed = done = 0
+    for r, (ans, err) in in_parallel(lambda r: judge(client, r), todo, workers):
         if err:                                                     # not saved, so the next run tries it again
+            failed += 1
             print(f"  {r['pair_id']}: {err}")
-            failed_in_row += 1
-            if failed_in_row >= 10:
-                sys.exit("10 requests in a row failed. Fix the problem above and run the same command again.")
+            if failed >= 20 and failed > done:
+                sys.exit("Most requests are failing. Fix the problem above and run the same command again.")
             continue
-        failed_in_row = 0
-        append("recheck.jsonl", {"pair_id": r["pair_id"], **chk})
-        sample.append((r, chk))
-        if n % 100 == 0:
-            print(f"  {n:,} of {len(todo):,} re-checked", flush=True)
-    if limit:
-        import pandas as pd
-        rows = []
-        for r, chk in sample:
-            t, bad = judge(chk)
-            c = r["changes"][0]
-            f = "headline" if c["field"] == "headline" else "content"
-            rows.append({"pair_id": r["pair_id"], "topic": r["topic"], "asked for": r["assigned_type"],
-                         "old type": r["change_type"], "new type": t, "left out because": bad or "",
-                         "central": chk["central"], "original": c["original_text"], "altered": c["altered_text"],
-                         "sentence (altered)": B._context(r["altered"][f], c["altered_text"], 150),
-                         "reason": chk["reason"], "MY TYPE": "", "I AGREE (y/n)": ""})
-        save_excel(new("recheck_sample.xlsx"), {"Sample": pd.DataFrame(rows)})
-        print("Read dataset_v4_output/recheck_sample.xlsx before you run the full re-check.")
+        append("judged.jsonl", {"pair_id": r["pair_id"], "model": client.model, "answers": ans})
+        done += 1
+        strong += verdict(ans)[1] is None
+        if done % 100 == 0:
+            print(f"  {done:,} of {len(todo):,} judged, {strong:,} strong", flush=True)
+    print(f"Done: {done:,} judged, {strong:,} strong, {failed:,} failed requests" + (" (run --judge again for those)." if failed else "."))
 
 
 # ---------------------------------------------------------------------------------------------- step: --fill
-def avoid_list(ctype, rows):
-    count = Counter(B.ws(r["changes"][0]["altered_text"]) for r in rows if r["change_type"] == ctype and r["changes"])
-    return [v for v, n in count.most_common(25) if n > VALUE_CAP and not v.isdigit()]
+def avoid_list(rows):
+    count = Counter(B.ws(r["changes"][0]["altered_text"]) for r in rows if r["clean"] and r["changes"])
+    return [v for v, n in count.most_common(20) if n > VALUE_CAP and len(v) > 3 and not re.search(r"\d", v)]
 
 
-def fill(client, limit):
+def stock(topics):
+    """Articles whose full text is already on disk: {idx: row}. These cost nothing to read."""
+    rows = {}
+    for folder in (OLD_DIR, NEW_DIR):
+        for r in B.read_jsonl(os.path.join(folder, "articles.jsonl")):
+            if int(r["idx"]) in topics:
+                rows[int(r["idx"])] = r
+    return rows
+
+
+def all_topics():
+    out = {}
+    for folder in (OLD_DIR, NEW_DIR):
+        out.update({int(r["idx"]): r["topic"] for r in B.read_jsonl(os.path.join(folder, "topics.jsonl"))})
+    return out
+
+
+def fetch_more(client, topic, wanted, topics, have):
+    """Take `wanted` more articles of this topic from NSINA, labelling topics first if there are not enough."""
+    path = B.nsina_file()
+    pool = [it for it in B.get_pool(path, B.get_index(path)) if int(it["idx"]) not in have]
+    mine = lambda: [int(it["idx"]) for it in pool if topics.get(int(it["idx"])) == topic]
+    B.OUTPUT_DIR = NEW_DIR                                          # labels and texts are written to the new folder only
+    try:
+        if len(mine()) < wanted:
+            hint = SECTION_HINTS.get(topic)
+            todo = [it for it in pool if int(it["idx"]) not in topics]
+            todo.sort(key=lambda it: not (hint and hint.search(f"{it['raw_category']} {it['headline']}")))
+            print(f"  labelling more articles to find {topic} ...", flush=True)
+            B.label_items(todo, client, topics, stop=lambda: len(mine()) >= wanted)
+        B.get_texts(path, [{"idx": i} for i in mine()[:wanted]])
+    finally:
+        B.OUTPUT_DIR = OLD_DIR
+
+
+def fill(client, workers, limit):
     quotas = B.cell_quotas()
-    old, tried = load_old()
-    if len(load_checks()) < len(old):
-        missing = len(old) - len(load_checks())
-        if not limit:
-            sys.exit(f"{missing:,} pairs are not re-checked yet. Finish --recheck first, or you will pay for pairs you do not need.")
-        print(f"Note: {missing:,} pairs are not re-checked yet, so the shortage below is too high. Fine for a small test.")
+    judged = load_judged()
+    waiting = sum(worth_judging(r) for p, r in load_old().items() if p not in judged)
+    if waiting > 50 and not limit:
+        sys.exit(f"{waiting:,} old pairs are not judged yet. Run --judge first, or you will pay for pairs you may already have.")
     ok, rows = good_pairs()
     _, _, used, _ = select(ok, quotas)
     need = {c: q + SPARE - used[c] for c, q in quotas.items() if used[c] < q}
     if not need:
         print("Every cell is full. Run --export.")
         return
-    print(f"New pairs to make (with {SPARE} spare per short cell): {sum(need.values()):,} in {len(need)} cells.")
-
-    # B reads and writes its caches in B.OUTPUT_DIR. The read-only NSINA caches come from the old folder.
-    path = B.nsina_file()
-    pool = B.get_pool(path, B.get_index(path))
-    topics = B.load_topics()
-    B.OUTPUT_DIR = NEW_DIR                                          # from here on, B writes only to the new folder
-    topics.update(B.load_topics())
-    tried |= set(load_topup())
-    free = [it for it in pool if "NS%07d" % int(it["idx"]) not in tried]
-
-    def candidates(topic, ctype):
-        return [it for it in free if topics.get(int(it["idx"])) == topic and B.can_try(ctype, it)]
-
-    per_topic = Counter()
-    for (t, _), n in need.items():
-        per_topic[t] += n
-    for topic in per_topic:                                         # label more articles where a topic is running out
-        cells = {k: n for (t, k), n in need.items() if t == topic}
-        enough = lambda: (all(len(candidates(topic, k)) >= 6 * n for k, n in cells.items()) and
-                          sum(topics.get(int(it["idx"])) == topic for it in free) >= 6 * sum(cells.values()))
-        if not enough():
-            hint = SECTION_HINTS.get(topic)
-            todo = [it for it in free if int(it["idx"]) not in topics and any(B.can_try(k, it) for k in cells)]
-            todo.sort(key=lambda it: not (hint and hint.search(f"{it['raw_category']} {it['headline']}")))
-            print(f"Labelling more articles for {topic} ...")
-            B.label_items(todo, client, topics, stop=enough)
-        print(f"  {topic}: " + ", ".join(f"{k} needs {n}, {len(candidates(topic, k))} candidates" for k, n in cells.items()))
-
-    rng = random.Random(B.RANDOM_SEED)
-    supply = {}
-    for cell in need:                                               # the news sites take turns inside each cell
-        by_src = defaultdict(list)
-        for it in candidates(*cell):
-            by_src[it["source"]].append(int(it["idx"]))
-        for lst in by_src.values():
-            rng.shuffle(lst)
-        supply[cell] = []
-        while any(by_src.values()):
-            supply[cell] += [by_src[s].pop() for s in sorted(by_src) if by_src[s]]
-        supply[cell].reverse()                                      # so that pop() takes them in this order
-    queue, reserved = {c: [] for c in need}, set()
-    while True:                                                     # share the articles: the cell that is worst off picks next
-        open_cells = [c for c in need if supply[c] and len(queue[c]) < 12 * need[c]]
-        if not open_cells:
-            break
-        cell = min(open_cells, key=lambda c: len(queue[c]) / need[c])
-        idx = supply[cell].pop()
-        if idx not in reserved:
-            reserved.add(idx)
-            queue[cell].append(idx)
-
-    texts = {int(r["idx"]): r for r in B.read_jsonl(os.path.join(OLD_DIR, "articles.jsonl"))}
-    missing = [{"idx": i} for q in queue.values() for i in q if i not in texts]
-    texts.update(B.get_texts(path, missing))
-
+    total = sum(need.values())
+    print(f"Strong pairs to make (with {SPARE} spare per short cell): {total:,} in {len(need)} cells.")
+    topics = all_topics()
+    articles = stock(topics)
+    blocked = {int(r["pair_id"][2:]) for r in ok} | {int(p[2:]) for p in load_made()}
     nd = NearDup()
     for r in ok:
         nd.add(r["pair_id"], r["original"]["headline"] + " " + r["original"]["content"])
-    calls, start = 0, sum(need.values())
-    while any(n > 0 and queue[c] for c, n in need.items()):
-        for cell in [c for c, n in need.items() if n > 0 and queue[c]]:
-            if limit and calls >= limit:
-                print(f"Stopped after {calls} articles (--limit).")
-                return
-            topic, ctype = cell
-            idx = queue[cell].pop(0)
-            if idx not in texts:
+
+    def queue_for(topic):
+        ids = [i for i in articles if topics[i] == topic and i not in blocked]
+        random.Random(B.RANDOM_SEED).shuffle(ids)
+        return ids
+    queues = {t: queue_for(t) for t in {c[0] for c in need}}
+    print("Articles ready to try: " + ", ".join(f"{t} {len(q):,}" for t, q in sorted(queues.items())))
+    tried = made = errors = 0
+    next_note = 50
+    refills = Counter()
+    while any(n > 0 for n in need.values()):
+        batch, avoid = [], avoid_list(rows)
+        waiting_types = Counter()                                   # articles in this batch already aimed at a cell
+        for _ in range(workers * 4):
+            left = Counter()
+            for (t, k), n in need.items():
+                if n > 0 and queues[t]:
+                    left[t] += n
+            if not left or (limit and tried + len(batch) >= limit):
+                break
+            topic = max(left, key=lambda t: left[t] / (1 + waiting_types[t]))
+            idx = queues[topic].pop()
+            blocked.add(idx)
+            row = dict(articles[idx], article_id="NS%07d" % idx, topic=topic)
+            text = f"{row[B.COL['headline']]} {row[B.COL['content']]}"
+            if nd.find(row["article_id"], text):
                 continue
-            row = dict(texts[idx], article_id="NS%07d" % idx, topic=topic)
-            head, body = row[B.COL["headline"]], row[B.COL["content"]]
-            if nd.find(row["article_id"], f"{head} {body}"):
+            elig = B.eligibility(row[B.COL["content"]])
+            cells = sorted((k for (t, k), n in need.items() if t == topic and n > 0 and B.can_try(k, elig)),
+                           key=lambda k: -need[(topic, k)] / (1 + waiting_types[(topic, k)]))[:TYPES_OFFERED]     # the neediest types
+            if cells:
+                waiting_types[topic] += 1
+                waiting_types.update((topic, k) for k in cells)
+                batch.append((row, cells))
+        if not batch:
+            if limit and tried >= limit:
+                break
+            for topic in {t for (t, _), n in need.items() if n > 0 and not queues[t]}:
+                refills[topic] += 1
+                want = 4 * sum(n for (t, _), n in need.items() if t == topic and n > 0)
+                if refills[topic] <= 5:
+                    fetch_more(client, topic, max(100, min(want, 3000)), topics, set(articles))
+            articles = stock(topics)
+            queues = {t: queue_for(t) for t in queues}
+            if not any(queues[t] for (t, _), n in need.items() if n > 0):
+                break
+            continue
+        for (row, _), rec in in_parallel(lambda x: make_and_judge(client, x[0], x[1], avoid), batch, workers):
+            tried += 1
+            if rec is None:
+                errors += 1
+                if errors >= 30 and errors > tried / 2:
+                    sys.exit("Most requests are failing (see above). Fix it and run the same command again.")
                 continue
-            avoid = avoid_list(ctype, rows)
-            extra = EXTRA_RULES.format(avoid=("- These values are used too often already, choose something else: " +
-                                              ", ".join(avoid).replace("{", "").replace("}", "")) if avoid else "")
-            main, article = B.ALTER_PROMPT.split("\nHeadline:\n", 1)
-            prompt = (main + extra + "\nHeadline:\n" + article).format(
-                ctype=ctype, definition=B.CHANGE_TYPES[ctype], headline=head, content=body)
-            rec = B.build_record(row, client.call_json(prompt, B.ALTER_SCHEMA, temperature=0.8), ctype, client.model)
-            calls += 1
-            if rec["status"] == "ok" and rec["clean"]:
-                chk, err = check_pair(client, rec)
-                if err:
-                    print(f"  {rec['pair_id']}: check failed ({err}); skipped")
-                    continue                                        # not saved, so it can be tried again
-                rec = with_check(rec, chk)
-            append("topup.jsonl", rec)
-            rows.append(rec) if rec["status"] == "ok" else None
-            if rec["status"] == "ok" and rec["clean"]:
-                nd.add(rec["pair_id"], f"{head} {body}")
-                got = (topic, rec["change_type"])
-                if got in need:
-                    need[got] -= 1
-            if calls % 25 == 0:
-                print(f"  {calls} articles tried, {sum(max(0, n) for n in need.values()):,} of {start:,} pairs still to make", flush=True)
-    left = {f"{t} / {k}": n for (t, k), n in need.items() if n > 0}
-    print("Every cell is full. Run --export." if not left else
-          f"Ran out of candidates for {left}. Run --fill again: it will label more articles.")
+            append("made.jsonl", rec)
+            if rec["status"] == "ok":
+                rows.append(rec)
+                cell = (rec["topic"], rec["change_type"])
+                text = f"{row[B.COL['headline']]} {row[B.COL['content']]}"
+                if rec["clean"] and not nd.find(rec["pair_id"], text):
+                    nd.add(rec["pair_id"], text)
+                    made += 1
+                    if cell in need:
+                        need[cell] -= 1
+        if tried >= next_note:
+            next_note = tried + 50
+            print(f"  {tried:,} articles tried, {made:,} strong pairs made, {sum(max(0, n) for n in need.values()):,} of {total:,} still to make", flush=True)
+    short = {f"{t} / {k}": n for (t, k), n in need.items() if n > 0}
+    if not short:
+        print("Every cell is full. Run --export.")
+    elif limit:
+        print(f"Stopped after {tried} articles (--limit): {made} strong pairs.")
+    else:
+        print(f"No more articles for: {short}. Send this message to whoever maintains the script.")
 
 
 SECTION_HINTS = {
@@ -424,6 +657,47 @@ SECTION_HINTS = {
     "POLITICS": re.compile(r"politic|දේශපාලන", re.I),
     "CRIME_LAW": re.compile(r"crime|court|law|අපරාධ|අධිකරණ|පොලි", re.I),
 }
+
+
+# ---------------------------------------------------------------------------------------------- step: --test
+def test(client, n, workers, only):
+    """n articles, the same ones for every model, spread over topics and change types. Nothing here enters the dataset."""
+    import pandas as pd
+    topics = all_topics()
+    articles = stock(topics)
+    rng = random.Random(7)
+    by_topic = defaultdict(list)
+    for i in sorted(articles):
+        by_topic[topics[i]].append(i)
+    types, jobs = list(B.CHANGE_TYPES), []
+    for j in range(n):
+        topic = list(B.TOPICS)[j % len(B.TOPICS)]
+        idx = by_topic[topic].pop(rng.randrange(len(by_topic[topic])))
+        row = dict(articles[idx], article_id="NS%07d" % idx, topic=topic)
+        elig = B.eligibility(row[B.COL["content"]])
+        offer = only or [k for k in types[j % 8:] + types[:j % 8] if B.can_try(k, elig)][:TYPES_OFFERED]
+        jobs.append((row, offer))
+    results = []
+    for (row, offer), rec in in_parallel(lambda x: make_and_judge(client, x[0], x[1], []), jobs, workers):
+        ok = rec is not None and rec["status"] == "ok"
+        weak = "request failed" if rec is None else rec.get("reason") or rec["qa"]["review_reason"]
+        results.append({
+            "article": row["article_id"], "topic": row["topic"], "result": weak or "STRONG",
+            "type": rec["change_type"] if ok else "", "main claim": rec["main_claim"] if ok else "",
+            "false claim": rec["false_claim"] if ok else "",
+            "original headline": row[B.COL["headline"]], "altered headline": rec["altered"]["headline"] if ok else "",
+            "changes": "\n".join(f"{c['original_text']} -> {c['altered_text']}" for c in rec["changes"]) if ok else "",
+            "original content": row[B.COL["content"]], "altered content": rec["altered"]["content"] if ok else "",
+            "checker": (rec["qa"]["judge"]["read"]["conflict_quote"] or rec["qa"]["verify_reason"]) if ok else "",
+            "STRONG (y/n)": "", "WHY NOT": ""})
+        print(f"  {len(results)}/{n} {row['article_id']}: {weak or 'STRONG'}", flush=True)
+    results.sort(key=lambda r: (r["result"] != "STRONG", r["article"]))
+    name = "_".join([re.sub(r"[^A-Za-z0-9.-]+", "_", client.model)] + (only or []))
+    path = new(f"test_{B.PROMPT_VERSION}_{name}.xlsx")
+    use = pd.DataFrame({"measure": list(client.tokens), "value": list(client.tokens.values())})
+    save_excel(path, {"Test": pd.DataFrame(results), "Usage": use})
+    good = sum(r["result"] == "STRONG" for r in results)
+    print(f"\n{good} of {n} articles gave a pair that passed every check. Read {path} and fill in STRONG (y/n).")
 
 
 # ---------------------------------------------------------------------------------------------- step: --export
@@ -473,11 +747,11 @@ def export(allow_partial):
     rng.shuffle(pick)
     review = pd.DataFrame([{
         "no": n, "pair_id": r["pair_id"], "topic": r["topic"], "change_type": r["change_type"],
-        "checker_central": r["qa"]["verify_central"],
+        "false_claim": r.get("false_claim", ""),
         "changes": "\n".join(f"[{c['field']}] {c['original_text']} -> {c['altered_text']}" for c in r["changes"]),
         "headline": r["original"]["headline"], "altered_headline": r["altered"]["headline"],
         "content": r["original"]["content"], "altered_content": r["altered"]["content"],
-        "TOPIC OK (y/n)": "", "TYPE OK (y/n)": "", "CENTRAL (y/n)": "", "PLAUSIBLE (y/n)": "",
+        "TOPIC OK (y/n)": "", "TYPE OK (y/n)": "", "MAIN POINT (y/n)": "", "BELIEVABLE (y/n)": "",
         "KEEP (y/n)": "", "NOTES": ""} for n, r in enumerate(pick, 1)])
     seen = {r["pair_id"] for r in pick}
     rest = [r for r in sorted(chosen, key=lambda r: r["pair_id"]) if r["pair_id"] not in seen]
@@ -490,35 +764,50 @@ def export(allow_partial):
     else:
         save_excel(path, {"Pairs (240)": review, "Topics (100)": topic})
         print(f"Wrote hand_review.xlsx: {len(review)} pairs and {len(topic)} topic checks.")
-    central = sum(bool(r["qa"]["verify_central"]) for r in chosen)
-    print(f"Central changed fact: {central:,} of {len(chosen):,} pairs ({central / len(chosen):.0%}). Spare good pairs: {len(spare):,}.")
+    print(f"Spare strong pairs: {len(spare):,}. Old pairs kept: {sum(r['generation']['prompt_version'] != B.PROMPT_VERSION for r in chosen):,}.")
     print("Shortcut test:", shortcut_test())
 
 
 def main():
     ap = argparse.ArgumentParser(description="Finish Dataset A (see the notes at the top of this file)")
     step = ap.add_mutually_exclusive_group(required=True)
-    for name in ("status", "recheck", "fill", "export"):
+    step.add_argument("--test", type=int, metavar="N", help="try N articles with one model")
+    for name in ("status", "judge", "fill", "export"):
         step.add_argument("--" + name, action="store_true")
-    ap.add_argument("--limit", type=int, help="small test run")
-    ap.add_argument("--rpm", type=int, help="Gemini requests per minute")
+    ap.add_argument("--model", default=B.MODEL_NAME, help="Gemini model for writing and checking")
+    ap.add_argument("--types", help="with --test: offer only these change types, for example DATE_TIME,QUOTE_ATTRIBUTION")
+    ap.add_argument("--location", help="Vertex AI location, for example global")
+    ap.add_argument("--limit", type=int, help="with --fill: stop after this many articles")
+    ap.add_argument("--rpm", type=int, default=30, help="requests per minute (default 30)")
+    ap.add_argument("--workers", type=int, default=6, help="requests at the same time (default 6)")
     ap.add_argument("--partial", action="store_true", help="with --export: export even if some cells are not full")
     a = ap.parse_args()
     os.makedirs(NEW_DIR, exist_ok=True)
-    if a.rpm:
-        B.REQUESTS_PER_MINUTE = a.rpm
     if a.status:
         status()
-    elif a.export:
+        return
+    if a.export:
         export(a.partial)
-    else:
-        client = B.GeminiClient(B.MODEL_NAME)
-        try:
-            (recheck if a.recheck else fill)(client, a.limit)
-        except KeyboardInterrupt:
-            print("\nStopped. Finished work is saved; run the same command to continue.")
-        except (B.FatalApiError, B.NetworkDownError) as e:
-            sys.exit(f"\nStopped: {e}\nFinished work is saved; run the same command to continue.")
+        return
+    B.REQUESTS_PER_MINUTE = a.rpm
+    B.GCP_LOCATION = a.location or B.GCP_LOCATION
+    client = Client(a.model)
+    try:
+        if a.test:
+            only = [t.strip().upper() for t in (a.types or "").split(",") if t.strip()]
+            if set(only) - set(B.CHANGE_TYPES):
+                sys.exit(f"Unknown change type. Use: {', '.join(B.CHANGE_TYPES)}")
+            test(client, a.test, a.workers, only)
+        elif a.judge:
+            judge_old(client, a.workers)
+        else:
+            fill(client, a.workers, a.limit)
+    except KeyboardInterrupt:
+        print("\nStopped. Finished work is saved; run the same command to continue.")
+    except (B.FatalApiError, B.NetworkDownError) as e:
+        sys.exit(f"\nStopped: {e}\nFinished work is saved; run the same command to continue.")
+    finally:
+        print(client.usage())
 
 
 if __name__ == "__main__":
