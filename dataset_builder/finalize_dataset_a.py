@@ -19,6 +19,8 @@ Run in this order (same .env and gcloud login as before)
         If a model is "not found", add --location global, or copy its exact name from the Vertex AI Model Garden.
   2. python finalize_dataset_a.py --fill --six --model <chosen> --budget 5     make new pairs, stop at about 5 dollars
         Repeat with a larger budget until every cell is full. Leave out --six for the original eight change types.
+        Add --flexible for equal topics with change types only as equal as the news allows (none above 25% of a topic).
+        The choice is remembered in flexible.txt; delete that small file to go back to equal cells.
   3. (optional) python finalize_dataset_a.py --judge --model <chosen>          also use strong pairs from the old dataset
   4. python finalize_dataset_a.py --export                      final files + hand_review.xlsx (240 pairs, 100 topics)
   5. Fill in hand_review.xlsx, then run --export again: pairs with KEEP = n are replaced by spare pairs
@@ -151,6 +153,39 @@ COMPARE_SCHEMA = _schema(is_speaker=_b, change_type=_s, one_fact=_b, really_fals
 # ---------------------------------------------------------------------------------------------- small helpers
 def new(name):
     return os.path.join(NEW_DIR, name)
+
+
+FLEXIBLE = False             # True = every topic gets the same number; change types are as equal as the news allows
+TYPE_CAP = 0.25              # in flexible mode, no change type may fill more than this part of a topic
+
+
+def topic_targets():
+    """Pairs per topic: always equal (the first topics take the remainder)."""
+    out = Counter()
+    for (t, _), n in B.cell_quotas().items():
+        out[t] += n
+    return out
+
+
+def type_cap():
+    return round(TYPE_CAP * B.N_PAIRS / len(B.TOPICS))
+
+
+def level_quotas(counts):
+    """Flexible mode: in every topic, raise all change types to the same level, as far as the pairs allow."""
+    quotas = {}
+    for topic, total in topic_targets().items():
+        have = {k: min(counts[(topic, k)], type_cap()) for k in B.CHANGE_TYPES}
+        q, left = {k: 0 for k in have}, total
+        while left > 0 and any(q[k] < have[k] for k in have):
+            grow = [k for k in have if q[k] < have[k]]
+            step = max(1, min(left // len(grow), min(have[k] - q[k] for k in grow)))
+            for k in grow:
+                if left > 0:
+                    q[k] += step
+                    left -= step
+        quotas.update({(topic, k): n for k, n in q.items()})
+    return quotas
 
 
 def price(model):
@@ -384,7 +419,9 @@ def apply_edits(text, edits):
             return None, "a sentence in the edits is not in the article"
         for i in hits:
             start, end = tokens[i][1], tokens[i + n - 1][2]
-            spans.append((start, end, put_back(text[start:end], str(e["altered_sentence"]).strip())))
+            span = (start, end, put_back(text[start:end], str(e["altered_sentence"]).strip()))
+            if span not in spans:                                   # the same sentence can be listed twice
+                spans.append(span)
     spans.sort()
     out, pos = [], 0
     for start, end, value in spans:
@@ -525,11 +562,10 @@ def worth_judging(r):
 
 
 def status():
-    quotas = B.cell_quotas()
     old, judged, made = load_old(), load_judged(), load_made()
     todo = sum(worth_judging(r) for p, r in old.items() if p not in judged)
     ok, rows = good_pairs()
-    chosen, spare, used, dups = select(ok, quotas)
+    chosen, spare, used, dups, short = choose(ok)
     weak = Counter(verdict(a["answers"])[1] for a in judged.values())
     print(f"Old pairs: {len(old):,}. Judged: {len(judged):,} ({weak.pop(None, 0):,} strong). Still worth judging: {todo:,}.")
     if weak:
@@ -538,10 +574,28 @@ def status():
         why = Counter("strong" if r.get("clean") else r.get("reason") or r["qa"]["review_reason"] for r in made.values())
         print(f"New pairs tried: {len(made):,}", dict(why.most_common(8)))
     print(f"Near-duplicate stories left out: {dups:,}. Dropped in your hand review: {len(load_drops()):,}")
-    B.print_grid("Strong pairs ready (at most the target per cell):", {c: min(n, quotas[c]) for c, n in used.items()})
-    short = {f"{t} / {k}": q - used[(t, k)] for (t, k), q in quotas.items() if used[(t, k)] < q}
-    print(f"\n{len(chosen):,} of {sum(quotas.values()):,} pairs ready; {sum(short.values()):,} still needed in {len(short)} cells.")
+    B.print_grid("Strong pairs that would go into the dataset now:", Counter((r["topic"], r["change_type"]) for r in chosen))
+    print(f"\n{len(chosen):,} of {B.N_PAIRS:,} pairs ready; {sum(short.values()):,} still needed in {len(short)} "
+          f"{'topics' if FLEXIBLE else 'cells'}.")
     return chosen, spare, short
+
+
+def choose(ok):
+    """The pairs of the final dataset. Returns chosen, spare, counts, near-duplicates, missing pairs."""
+    if not FLEXIBLE:
+        quotas = B.cell_quotas()
+        chosen, spare, used, dups = select(ok, quotas)
+        short = {f"{t} / {k}": q - used[(t, k)] for (t, k), q in quotas.items() if used[(t, k)] < q}
+        return chosen, spare, used, dups, short
+    every, _, used, dups = select(ok, defaultdict(lambda: 10 ** 9))
+    quotas, taken, chosen, spare = level_quotas(used), Counter(), [], []
+    for r in every:
+        cell = (r["topic"], r["change_type"])
+        (chosen if taken[cell] < quotas[cell] else spare).append(r)
+        taken[cell] += 1
+    got = Counter(r["topic"] for r in chosen)
+    short = {t: n - got[t] for t, n in topic_targets().items() if got[t] < n}
+    return chosen, spare, used, dups, short
 
 
 # ---------------------------------------------------------------------------------------------- step: --judge
@@ -611,13 +665,29 @@ def fill(client, workers, limit, budget):
     if not load_judged():
         print("No old pairs are used: every pair will be new, from one model and one prompt.")
     ok, rows = good_pairs()
-    _, _, used, _ = select(ok, quotas)
-    need = {c: q + SPARE - used[c] for c, q in quotas.items() if used[c] < q}
-    if not need:
-        print("Every cell is full. Run --export.")
+    if FLEXIBLE:                                                    # rem = pairs a topic still needs; need = room per change type
+        used = choose(ok)[2]
+        cap = type_cap()
+        rem = {t: n + SPARE * len(B.CHANGE_TYPES) - sum(min(used[(t, k)], cap) for k in B.CHANGE_TYPES) for t, n in topic_targets().items()}
+        need = {(t, k): cap - used[(t, k)] if rem[t] > 0 else 0 for t in rem for k in B.CHANGE_TYPES}
+    else:
+        _, _, used, _ = select(ok, quotas)
+        need = {c: q + SPARE - used[c] for c, q in quotas.items() if used[c] < q}
+        rem = None
+
+    def still():
+        """Pairs still to make, per topic."""
+        out = Counter()
+        for (t, _), n in need.items():
+            if n > 0:
+                out[t] += n
+        return Counter({t: min(n, rem[t]) for t, n in out.items() if rem[t] > 0}) if FLEXIBLE else out
+    if not still():
+        print("Everything is full. Run --export.")
         return
-    total = sum(need.values())
-    print(f"Strong pairs to make (with {SPARE} spare per short cell): {total:,} in {len(need)} cells.")
+    total = sum(still().values())
+    print(f"Strong pairs to make (with a few spare): {total:,}. " + ("Topics equal, change types as equal as possible." if FLEXIBLE else
+                                                                    f"{len(need)} cells are short."))
     topics = all_topics()
     articles = stock(topics)
     blocked = {int(r["pair_id"][2:]) for r in ok} | {int(p[2:]) for p in load_made()}
@@ -641,10 +711,7 @@ def fill(client, workers, limit, budget):
         batch, avoid = [], avoid_list(rows)
         waiting_types = Counter()                                   # articles in this batch already aimed at a cell
         for _ in range(workers * 4):
-            left = Counter()
-            for (t, k), n in need.items():
-                if n > 0 and queues[t]:
-                    left[t] += n
+            left = Counter({t: n for t, n in still().items() if queues[t]})
             if not left or (limit and tried + len(batch) >= limit):
                 break
             topic = max(left, key=lambda t: left[t] / (1 + waiting_types[t]))
@@ -666,7 +733,7 @@ def fill(client, workers, limit, budget):
                 break
             for topic in {t for (t, _), n in need.items() if n > 0 and not queues[t]}:
                 refills[topic] += 1
-                want = 4 * sum(n for (t, _), n in need.items() if t == topic and n > 0)
+                want = 4 * still()[topic]
                 if refills[topic] <= 5:
                     fetch_more(client, topic, max(100, min(want, 3000)), topics, set(articles))
             articles = stock(topics)
@@ -689,14 +756,18 @@ def fill(client, workers, limit, budget):
                 if rec["clean"] and not nd.find(rec["pair_id"], text):
                     nd.add(rec["pair_id"], text)
                     made += 1
-                    if cell in need:
+                    if need.get(cell, 0) > 0:
                         need[cell] -= 1
+                        if FLEXIBLE:
+                            rem[cell[0]] -= 1
+                            if rem[cell[0]] <= 0:                   # this topic is complete
+                                need.update({c: 0 for c in need if c[0] == cell[0]})
         if tried >= next_note:
             next_note = tried + 50
-            print(f"  {tried:,} articles tried, {made:,} strong pairs made, {sum(max(0, n) for n in need.values()):,} of {total:,} still to make, about ${client.cost():.2f}", flush=True)
-    short = {f"{t} / {k}": n for (t, k), n in need.items() if n > 0}
+            print(f"  {tried:,} articles tried, {made:,} strong pairs made, {sum(still().values()):,} of {total:,} still to make, about ${client.cost():.2f}", flush=True)
+    short = dict(still()) if FLEXIBLE else {f"{t} / {k}": n for (t, k), n in need.items() if n > 0}
     if not short:
-        print("Every cell is full. Run --export.")
+        print("Everything is full. Run --export.")
     elif client.cost() >= budget:
         print(f"{tried:,} articles tried, {made:,} strong pairs made. Still short: {sum(short.values()):,}.")
     elif limit:
@@ -794,6 +865,9 @@ def export(allow_partial):
     B.OUTPUT_DIR = NEW_DIR
     records = {r["pair_id"]: r for r in chosen}
     B.load_progress = lambda: records                               # B.export_all then exports exactly these pairs
+    if FLEXIBLE:                                                    # the check inside export_all uses the real cell sizes
+        final = Counter((r["topic"], r["change_type"]) for r in chosen)
+        B.cell_quotas = lambda: {(t, k): final[(t, k)] for t in B.TOPICS for k in B.CHANGE_TYPES}
     B.export_all()
 
     rng = random.Random(B.RANDOM_SEED)
@@ -836,6 +910,7 @@ def main():
     ap.add_argument("--types", help="with --test: offer only these change types, for example DATE_TIME,QUOTE_ATTRIBUTION")
     ap.add_argument("--six", action="store_true", help="use six change types (no DATE_TIME; quotes count as PERSON or ORGANISATION)")
     ap.add_argument("--pairs", type=int, help="size of the final dataset, for example 5000 (default 10000)")
+    ap.add_argument("--flexible", action="store_true", help="equal topics; change types as equal as the news allows")
     ap.add_argument("--budget", type=float, default=20.0, help="with --fill: stop this run at about this many US dollars (default 20)")
     ap.add_argument("--flex", action="store_true", help="half price, slower answers (Google Flex PayGo)")
     ap.add_argument("--think", choices=["minimal", "low", "medium", "high"], help="how much the writing model may think; less is cheaper")
@@ -862,6 +937,11 @@ def main():
         B.N_PAIRS = a.pairs
     elif os.path.exists(size_file):
         B.N_PAIRS = int(open(size_file).read())
+    flexible = new("flexible.txt")
+    if a.flexible and a.fill:
+        open(flexible, "w").close()
+    global FLEXIBLE
+    FLEXIBLE = a.flexible or os.path.exists(flexible)
     if a.status:
         status()
         return
