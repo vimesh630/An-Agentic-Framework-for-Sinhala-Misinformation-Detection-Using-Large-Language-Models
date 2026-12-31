@@ -23,6 +23,7 @@ Run in this order (same .env and gcloud login as before)
   4. python finalize_dataset_a.py --export                      final files + hand_review.xlsx (240 pairs, 100 topics)
   5. Fill in hand_review.xlsx, then run --export again: pairs with KEEP = n are replaced by spare pairs
   --status shows the counts at any time without calling Gemini. Ctrl+C is safe; run the same command to continue.
+Saving money: --flex (half price, slower), --think low (less hidden thinking), --check-model gemini-3.1-flash-lite.
 Speed: --rpm = requests per minute, --workers = requests at the same time (default 6). Lower both if you see 429 errors.
 """
 import argparse
@@ -42,11 +43,14 @@ import build_dataset_v2 as B
 
 OLD_DIR = B.OUTPUT_DIR
 NEW_DIR = os.path.join(os.path.dirname(os.path.abspath(OLD_DIR)), "dataset_v4_output")
-B.PROMPT_VERSION = "v4.2"
+B.PROMPT_VERSION = "v4.3"
 NEAR_DUP = 0.90              # same limit as in the methodology chapter
 SPARE = 5                    # extra good pairs per cell, to replace pairs dropped in the hand review
 VALUE_CAP = 12               # a new value used more often than this (per change type) goes on the avoid list
-PRICE_IN, PRICE_OUT = 0.75, 3.75   # Gemini 3.8 Flash, US dollars per million tokens, until 31 December 2026
+PRICES = {                   # US dollars per million tokens (input, output) at the global endpoint, from Google's price page
+    "gemini-3.1-flash-lite": (0.25, 1.50),
+    "gemini-3.8-flash": (0.75, 3.75) if time.strftime("%Y-%m-%d") < "2027-01-01" else (1.50, 7.50),
+}
 MIN_SIMILARITY = 0.70        # lower than before (0.85): sentences that depend on the changed fact must change too
 TYPES_OFFERED = 5            # change types the model may choose from for one article
 MAX_EDITS = 8                # an alteration that needs more rewritten sentences than this is refused
@@ -149,6 +153,10 @@ def new(name):
     return os.path.join(NEW_DIR, name)
 
 
+def price(model):
+    return PRICES.get(model, max(PRICES.values()))                  # an unknown model is counted at the highest price
+
+
 def use_six_types():
     """Six change types instead of eight. The quotas of all cells follow from B.CHANGE_TYPES."""
     global SIX
@@ -178,21 +186,39 @@ def types_text(types=None):
 
 
 class Client(B.GeminiClient):
-    """The builder's client, made safe for several requests at the same time. It also counts tokens."""
+    """The builder's client, made safe for several requests at the same time. It also counts tokens and money."""
 
-    def __init__(self, model):
+    def __init__(self, model, check_model=None, flex=False, think=None):
         super().__init__(model)
+        self.check_model, self.flex, self.think = check_model or model, flex, think
         self._lock, self._next = threading.Lock(), 0.0
-        self.tokens = Counter()
+        self.tokens, self.dollars = Counter(), 0.0
+        if flex:                                                    # half price, slower; only on the global endpoint
+            from google import genai
+            self.client = genai.Client(vertexai=True, project=B.GCP_PROJECT, location="global", http_options=self.types.HttpOptions(
+                api_version="v1", timeout=600000, headers={"X-Vertex-AI-LLM-Request-Type": "shared",
+                                                           "X-Vertex-AI-LLM-Shared-Request-Type": "flex"}))
+            B.MAX_RETRIES = 6
+        try:
+            thinking = self.types.ThinkingConfig(thinking_level=think) if think else None
+        except Exception:
+            sys.exit("Your google-genai package is too old for --think. Run: pip install --upgrade google-genai")
         real = self.client.models.generate_content
 
         def counted(**kw):
+            if think and kw["model"] == model:
+                kw["config"].thinking_config = thinking
             resp = real(**kw)
             u = getattr(resp, "usage_metadata", None)
+            n_in = getattr(u, "prompt_token_count", 0) or 0
+            think_n = getattr(u, "thoughts_token_count", 0) or 0
+            n_out = (getattr(u, "candidates_token_count", 0) or 0) + think_n
+            half = "FLEX" in str(getattr(u, "traffic_type", "")).upper()
+            p_in, p_out = price(kw["model"])
             with self._lock:
-                self.tokens["requests"] += 1
-                self.tokens["input"] += getattr(u, "prompt_token_count", 0) or 0
-                self.tokens["output"] += (getattr(u, "candidates_token_count", 0) or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
+                self.tokens.update({"requests": 1, "input": n_in, "output": n_out, "of which thinking": think_n,
+                                    "requests at half price": int(half)})
+                self.dollars += (n_in * p_in + n_out * p_out) / 1e6 * (0.5 if half else 1)
             return resp
         self.client.models.generate_content = counted
 
@@ -203,11 +229,15 @@ class Client(B.GeminiClient):
         time.sleep(max(0.0, start - time.time()))
 
     def cost(self):
-        return (self.tokens["input"] * PRICE_IN + self.tokens["output"] * PRICE_OUT) / 1e6
+        return self.dollars
 
     def usage(self):
         t = self.tokens
-        return f"About ${self.cost():.2f} at ${PRICE_IN} / ${PRICE_OUT} per million tokens. Used {t['requests']:,} requests, {t['input']:,} input tokens and {t['output']:,} output tokens (thinking included)."
+        text = (f"About ${self.dollars:.2f}. {t['requests']:,} requests ({t['requests at half price']:,} at half price), {t['input']:,} input "
+                f"and {t['output']:,} output tokens, of which {t['of which thinking']:,} thinking.")
+        if self.flex and t["requests"] and not t["requests at half price"]:
+            text += "\nWARNING: Google did not confirm the half price (Flex). Check your billing page before a long run."
+        return text
 
 
 def in_parallel(work, items, workers):
@@ -257,7 +287,8 @@ def shows_early(original, altered):
 def judge(client, r):
     """Two separate requests. Returns (answers, None) or (None, error)."""
     a, o = r["altered"], r["original"]
-    read = client.call_json(READ_PROMPT.format(headline=a["headline"], content=a["content"]), READ_SCHEMA, temperature=0.0)
+    read = client.call_json(READ_PROMPT.format(headline=a["headline"], content=a["content"]), READ_SCHEMA, temperature=0.0,
+                            model=client.check_model)
     if "_error" in read or not all(k in read for k in READ_SCHEMA["required"]):
         return None, read.get("_error", "incomplete answer")
     out = {"read": read}
@@ -270,7 +301,7 @@ def judge(client, r):
         types_block=types_text(), headline=o["headline"], content=o["content"], altered_headline=a["headline"],
         altered_content=a["content"], changes_block=changes, conflict_note=note,
         speaker_rule="" if SIX else " If is_speaker is true, use QUOTE_ATTRIBUTION, even when a name of a person or organisation was changed."),
-        COMPARE_SCHEMA, temperature=0.0)
+        COMPARE_SCHEMA, temperature=0.0, model=client.check_model)
     if "_error" in comp or not all(k in comp for k in COMPARE_SCHEMA["required"]):
         return None, comp.get("_error", "incomplete answer")
     comp["change_type"] = str(comp["change_type"]).strip().upper()
@@ -411,7 +442,7 @@ def make_pair(client, row, types, avoid):
             "qa": {"n_changes": len(changes), "n_facts": 1, "all_changes_verified": True, "unlogged_diff_regions": 0,
                    "content_similarity": round(ratio, 4), "headline_changed": alt_h != head, "assigned_type": ctype,
                    "format_drift_fixed": False},
-            "generation": {"model": client.model, "prompt_version": B.PROMPT_VERSION,
+            "generation": {"model": client.model, "check_model": client.check_model, "thinking": client.think or "default", "prompt_version": B.PROMPT_VERSION,
                            "generated_at": B.datetime.now(B.timezone.utc).isoformat(timespec="seconds")}}
 
 
@@ -716,9 +747,11 @@ def test(client, n, workers, only):
             "STRONG (y/n)": "", "WHY NOT": ""})
         print(f"  {len(results)}/{n} {row['article_id']}: {weak or 'STRONG'}", flush=True)
     results.sort(key=lambda r: (r["result"] != "STRONG", r["article"]))
-    name = "_".join((["six"] if SIX else []) + [re.sub(r"[^A-Za-z0-9.-]+", "_", client.model)] + (only or []))
+    name = "_".join((["six"] if SIX else []) + ([f"think-{client.think}"] if client.think else []) +
+                    (["check-" + client.check_model] if client.check_model != client.model else []) + [re.sub(r"[^A-Za-z0-9.-]+", "_", client.model)] + (only or []))
     path = new(f"test_{B.PROMPT_VERSION}_{name}.xlsx")
     use = pd.DataFrame({"measure": list(client.tokens), "value": list(client.tokens.values())})
+    use.loc[len(use)] = ["dollars", round(client.dollars, 4)]
     save_excel(path, {"Test": pd.DataFrame(results), "Usage": use})
     good = sum(r["result"] == "STRONG" for r in results)
     print(f"\n{good} of {n} articles gave a pair that passed every check. Read {path} and fill in STRONG (y/n).")
@@ -802,7 +835,11 @@ def main():
     ap.add_argument("--model", default=B.MODEL_NAME, help="Gemini model for writing and checking")
     ap.add_argument("--types", help="with --test: offer only these change types, for example DATE_TIME,QUOTE_ATTRIBUTION")
     ap.add_argument("--six", action="store_true", help="use six change types (no DATE_TIME; quotes count as PERSON or ORGANISATION)")
+    ap.add_argument("--pairs", type=int, help="size of the final dataset, for example 5000 (default 10000)")
     ap.add_argument("--budget", type=float, default=20.0, help="with --fill: stop this run at about this many US dollars (default 20)")
+    ap.add_argument("--flex", action="store_true", help="half price, slower answers (Google Flex PayGo)")
+    ap.add_argument("--think", choices=["minimal", "low", "medium", "high"], help="how much the writing model may think; less is cheaper")
+    ap.add_argument("--check-model", help="a cheaper model for the two checks, for example gemini-3.1-flash-lite")
     ap.add_argument("--location", help="Vertex AI location, for example global")
     ap.add_argument("--limit", type=int, help="with --fill: stop after this many articles")
     ap.add_argument("--rpm", type=int, default=30, help="requests per minute (default 30)")
@@ -817,6 +854,14 @@ def main():
         open(marker, "w").close()
     if a.six or (os.path.exists(marker) and not a.test):
         use_six_types()
+    size_file = new("target_pairs.txt")                             # remembers --pairs for --fill, --status and --export
+    if a.pairs and a.fill:
+        with open(size_file, "w") as f:
+            f.write(str(a.pairs))
+    if a.pairs:
+        B.N_PAIRS = a.pairs
+    elif os.path.exists(size_file):
+        B.N_PAIRS = int(open(size_file).read())
     if a.status:
         status()
         return
@@ -825,7 +870,7 @@ def main():
         return
     B.REQUESTS_PER_MINUTE = a.rpm
     B.GCP_LOCATION = a.location or B.GCP_LOCATION
-    client = Client(a.model)
+    client = Client(a.model, a.check_model, a.flex, a.think)
     try:
         if a.test:
             only = [t.strip().upper() for t in (a.types or "").split(",") if t.strip()]
