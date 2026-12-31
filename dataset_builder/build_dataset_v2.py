@@ -19,14 +19,14 @@ What is new compared with v2
   * The work is done cell by cell in rotation, so if you stop early the dataset is still balanced.
 
 HOW TO RUN (same setup as v2: .env with GOOGLE_CLOUD_PROJECT; gcloud auth application-default login)
-  1. python build_dataset_v3.py --plan
+  1. python dataset_builder/build_dataset_v2.py --plan
         Reads NSINA, labels topics (cheap calls) and prints the grid with any shortfall. Alters nothing.
-  2. python build_dataset_v3.py --plan --import-v2 dataset_output/progress.jsonl      (optional: reuse v2 pairs)
-  3. python build_dataset_v3.py --limit 20       test run: 20 articles, then check dataset_v3_output/dataset.xlsx
-  4. python build_dataset_v3.py                  full run. Safe to stop with Ctrl+C and start again.
-  5. python build_dataset_v3.py --export-only    rebuild the Excel/JSON/CSV files without calling Gemini
+  2. python dataset_builder/build_dataset_v2.py --plan --import-v2 dataset_output/progress.jsonl      (optional: reuse v2 pairs)
+  3. python dataset_builder/build_dataset_v2.py --limit 20       test run: 20 articles, then check dataset_v3_output/dataset.xlsx
+  4. python dataset_builder/build_dataset_v2.py                  full run. Safe to stop with Ctrl+C and start again.
+  5. python dataset_builder/build_dataset_v2.py --export-only    rebuild the Excel/JSON/CSV files without calling Gemini
 The v2 output folder is not touched. v3 writes to dataset_v3_output (or OUTPUT_DIR_V3 in .env).
-normalize_dates.py works on the v3 output too:  python normalize_dates.py dataset_v3_output
+data_structuring.py works on the v3 output too:  python dataset_builder/data_structuring.py dataset_v3_output
 """
 import argparse
 import difflib
@@ -55,11 +55,11 @@ import pandas as pd
 if hasattr(sys.stdout, "reconfigure"):          # stops Sinhala/Unicode printing errors in the Windows terminal
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent          # the main project folder (.env and outputs live there)
 
 
 def load_env_file():
-    """Read KEY=VALUE lines from a .env file (next to this script, or in the folder you run from)."""
+    """Read KEY=VALUE lines from a .env file (in the main project folder, or in the folder you run from)."""
     for folder in (BASE_DIR, Path.cwd()):
         f = folder / ".env"
         if f.is_file():
