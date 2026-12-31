@@ -25,6 +25,9 @@ dataset_output/
 dataset_v*_output/
 *_output/
 
+# Evidence store data (large; made by evidence_store/)
+evidence_store_data/
+
 # Caches, logs, model artifacts
 *.log
 .cache/
