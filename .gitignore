@@ -1,5 +1,42 @@
+# Secrets
 .env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Virtual environments
 venv/
 .venv/
+.venv-*/
+env/
+
+# Python
 __pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Generated datasets / pipeline output (large, reproducible)
 dataset_output/
+dataset_v*_output/
+*_output/
+
+# Caches, logs, model artifacts
+*.log
+.cache/
+*.ckpt
+*.safetensors
+*.pt
+*.bin
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
