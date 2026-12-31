@@ -15,8 +15,8 @@ Writes new files next to them (the originals are not touched):
     date_report.csv               raw timestamp next to the parsed date, one row per article (for checking)
 
 Usage:
-    python normalize_dates.py                      # uses ./dataset_output (or OUTPUT_DIR from the environment)
-    python normalize_dates.py path/to/folder
+    python dataset_builder/data_structuring.py                      # uses ./dataset_output (or OUTPUT_DIR from the environment)
+    python dataset_builder/data_structuring.py path/to/folder
 
 date_status values:
     ok          parsed normally
